@@ -71,7 +71,11 @@ final class WindowsRuntime
             }
             throw new RuntimeException('Unsupported Windows command. Use: php index.php start|stop|reload|status');
         } catch (Throwable $throwable) {
-            fwrite(STDERR, '[windows] ' . $throwable->getMessage() . PHP_EOL);
+            if (DesktopRuntime::enabled()) {
+                DesktopRuntime::error($throwable);
+            } else {
+                fwrite(STDERR, '[windows] ' . $throwable->getMessage() . PHP_EOL);
+            }
             return 1;
         }
     }
@@ -85,6 +89,7 @@ final class WindowsRuntime
         return match (strtolower(trim($mode))) {
             'app' => self::startApp(),
             'process' => self::startProcess($name),
+            'desktop' => DesktopRuntime::run(),
             default => throw new RuntimeException('Invalid internal Windows child mode.'),
         };
     }
@@ -98,7 +103,7 @@ final class WindowsRuntime
             static fn(): array => self::supervisorPlan(),
             static fn(array $target): array => self::childCommand($target['mode'], $target['name'], $target['replica']),
             static fn(array $config): Worker => self::createWorker($config),
-            static function (array $specs): void { if (Banner::enabled()) { self::printBanner($specs); } self::applyConsoleTitle(); }
+            static function (array $specs): void { if (!DesktopRuntime::enabled() && Banner::enabled()) { self::printBanner($specs); } self::applyConsoleTitle(); }
         ))->run();
     }
 
@@ -125,6 +130,11 @@ final class WindowsRuntime
             $config['windows_count'] = self::processCount($spec);
             $groups[] = ['mode' => 'process', 'name' => (string) $name, 'group_name' => $name === 'main' ? 'process:main' : (string) $name,
                 'config' => $config, 'monitor' => self::isReloadMonitor($spec)];
+        }
+        if (DesktopRuntime::enabled()) {
+            // App/HTTP and background process groups start first; GUI waits for the selected HTTP page.
+            $groups[] = ['mode' => 'desktop', 'name' => 'desktop', 'group_name' => 'desktop',
+                'config' => ['windows_count' => 1], 'monitor' => false];
         }
         $targets = [];
         foreach ($groups as $group) {

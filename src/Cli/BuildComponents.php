@@ -26,7 +26,7 @@ final class BuildComponents
 
     // RC adapters use these small shared utilities beyond the upstream Composer dependency graph.
     private const CORE_LIBRARIES = ['think-helper', 'think-container', 'psr-container', 'psr-simple-cache', 'symfony-polyfill-mbstring'];
-    private const RUNTIME_CLI_FILES = ['banner.php', 'filesystem.php', 'windowsruntime.php', 'windowssupervisor.php', 'windowslistener.php', 'interactive.php'];
+    private const RUNTIME_CLI_FILES = ['banner.php', 'filesystem.php', 'windowsruntime.php', 'windowssupervisor.php', 'windowslistener.php', 'desktopruntime.php', 'interactive.php'];
 
     // Reviewed metadata for curated source-only bundles which intentionally omit upstream composer.json.
     private const CURATED_LIBRARIES = [

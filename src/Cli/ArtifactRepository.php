@@ -21,7 +21,7 @@ final class ArtifactRepository
     private static array $activeLocks = [];
 
     /** Default to the official repository; an explicit HTTPS mirror is a developer-owned trust decision. */
-    public function __construct(?callable $output = null, ?string $baseUrl = null)
+    public function __construct(?callable $output = null, ?string $baseUrl = null, private bool $removeLockFiles = false)
     {
         $this->output = $output;
         $this->baseUrl = rtrim($baseUrl ?? self::BASE_URL, '/');
@@ -99,16 +99,18 @@ final class ArtifactRepository
         }
     }
 
-    public static function runtimeArchive(string $version, string $platform, string $arch): string
+    public static function runtimeArchive(string $version, string $platform, string $arch, bool $desktop = false): string
     {
         [$version, $platform, $arch] = self::target($version, $platform, $arch);
-        return "php{$version}-{$platform}-{$arch}.zip";
+        $variant = $desktop && $platform === 'linux' ? '-desktop' : '';
+        return "php{$version}-{$platform}{$variant}-{$arch}.zip";
     }
 
-    public static function microArchive(string $version, string $platform, string $arch): string
+    public static function microArchive(string $version, string $platform, string $arch, bool $desktop = false): string
     {
         [$version, $platform, $arch] = self::target($version, $platform, $arch);
-        return "php{$version}-micro-{$platform}-{$arch}.zip";
+        $variant = $desktop && $platform === 'linux' ? '-desktop' : '';
+        return "php{$version}-micro-{$platform}{$variant}-{$arch}.zip";
     }
 
     public static function beastArchive(string $platform, string $arch): string
@@ -171,7 +173,11 @@ final class ArtifactRepository
         } finally {
             if (is_string($prepared) && is_file($prepared)) { @unlink($prepared); }
             if (is_string($archivePath) && is_file($archivePath)) { @unlink($archivePath); }
-            flock($lock, LOCK_UN); fclose($lock); unset(self::$activeLocks[$lockPath]);
+            try {
+                Filesystem::closeLock($lock, $this->removeLockFiles ? $lockPath : null);
+            } finally {
+                unset(self::$activeLocks[$lockPath]);
+            }
         }
     }
 
@@ -261,9 +267,10 @@ final class ArtifactRepository
     /** Bind names to the actual published layout, never an arbitrary ZIP entry or URL path. */
     private static function identity(string $archive, string $entry): array
     {
-        if (preg_match('/\Aphp([0-9]+\.[0-9]+)(-micro)?-(linux|macos|windows)-(x86_64|aarch64)\.zip\z/D', $archive, $match)) {
+        if (preg_match('/\Aphp([0-9]+\.[0-9]+)(-micro)?-(linux(?:-desktop)?|macos|windows)-(x86_64|aarch64)\.zip\z/D', $archive, $match)) {
             self::normalizePhpVersion($match[1]);
-            $platform = $match[3]; $arch = $match[4];
+            $platform = $match[3] === 'linux-desktop' ? 'linux' : $match[3];
+            $arch = $match[4];
             $expected = $match[2] === '-micro' ? 'micro.sfx' : self::runtimeEntry($platform);
         } elseif (preg_match('/\Arcmakerbeast-(linux|macos|windows)-(x86_64|aarch64)\.zip\z/D', $archive, $match)) {
             $platform = $match[1]; $arch = $match[2]; $expected = self::beastEntry($platform);
@@ -283,26 +290,34 @@ final class ArtifactRepository
         }
     }
 
-    /** A stable, bounded cooperative lock prevents two ensures from publishing mismatched cache metadata. */
+    /** Reopen between attempts so a pending deletion can finish even when another builder is waiting. */
     private static function lock(string $path)
     {
         if (isset(self::$activeLocks[$path])) { throw new RuntimeException('Recursive artifact cache operation.'); }
-        $path = Filesystem::fileTarget($path); Filesystem::mkdir(dirname($path));
-        $lock = @fopen($path, 'x+b');
-        if (!is_resource($lock)) { $lock = @fopen($path, 'r+b'); }
-        if (!is_resource($lock)) { throw new RuntimeException('Cannot open artifact cache lock.'); }
+        $path = Filesystem::fileTarget($path);
+        Filesystem::mkdir(dirname($path));
         $deadline = hrtime(true) / 1e9 + 10;
-        try {
-            while (!flock($lock, LOCK_EX | LOCK_NB)) {
-                if (hrtime(true) / 1e9 >= $deadline) { throw new RuntimeException('Artifact cache is busy; retry after the other operation finishes.'); }
-                usleep(50000);
-            }
+        do {
             Filesystem::fileTarget($path);
-            $opened = fstat($lock); $current = lstat($path);
-            if ($opened === false || $current === false || $opened['ino'] !== $current['ino'] || $opened['dev'] !== $current['dev']) { throw new RuntimeException('Artifact lock changed during open.'); }
-            self::$activeLocks[$path] = true;
-            return $lock;
-        } catch (\Throwable $error) { fclose($lock); throw $error; }
+            $lock = @fopen($path, 'x+b');
+            if (!is_resource($lock)) {
+                $lock = @fopen($path, 'r+b');
+            }
+            if (is_resource($lock)) {
+                try {
+                    if (flock($lock, LOCK_EX | LOCK_NB) && Filesystem::lockIsCurrent($path, $lock)) {
+                        self::$activeLocks[$path] = true;
+                        return $lock;
+                    }
+                } finally {
+                    if (!isset(self::$activeLocks[$path])) {
+                        fclose($lock);
+                    }
+                }
+            }
+            usleep(50000);
+        } while (hrtime(true) / 1e9 < $deadline);
+        throw new RuntimeException('Cannot acquire the artifact cache lock within 10 seconds: ' . $path);
     }
 
     /** Cache metadata detects accidental substitution/corruption; it is not a vendor signature. */

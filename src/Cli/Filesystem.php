@@ -339,6 +339,30 @@ final class Filesystem
         return $path;
     }
 
+    /** Check that the locked handle still refers to the regular file at this path. */
+    public static function lockIsCurrent(string $path, $handle): bool
+    {
+        clearstatcache(true, $path);
+        $opened = fstat($handle);
+        $current = @lstat($path);
+        return $opened !== false && $current !== false
+            && ($current['mode'] & 0170000) === 0100000 && $current['nlink'] === 1
+            && $opened['dev'] === $current['dev'] && $opened['ino'] === $current['ino']
+            && !self::isLinkPath($path);
+    }
+
+    /** A named lock must be unlinked while held; an unlocked path may already belong to another writer. */
+    public static function closeLock($handle, ?string $path = null): void
+    {
+        try {
+            if ($path !== null && self::lockIsCurrent($path, $handle)) {
+                @unlink($path);
+            }
+        } finally {
+            fclose($handle);
+        }
+    }
+
     /** Create a private sibling file. The caller owns closing and cleaning up the returned [path, stream]. */
     public static function temporaryFile(string $targetPath, string $prefix = 'rcmaker'): array
     {

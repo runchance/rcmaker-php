@@ -626,10 +626,16 @@ function base_path(){
 }
 
 function phar_path(){
+    if(defined('RCMAKER_MACOS_DESKTOP_PATH')){
+        return RCMAKER_MACOS_DESKTOP_PATH;
+    }
     return is_phar() ? dirname(realpath($_SERVER['SCRIPT_FILENAME'])) : BASE_PATH;
 }
 
 function runtime_path(){
+    if(defined('RCMAKER_MACOS_DESKTOP_PATH')){
+        return phar_path()."/runtime";
+    }
     $path = Config::get('app','runtime_path');
     return ($path !== null && $path !== '') ? $path : phar_path()."/runtime";
 }

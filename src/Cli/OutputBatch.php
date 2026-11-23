@@ -126,7 +126,7 @@ final class OutputBatch
     }
 
     /** Release all locks; preserve recovery copies if rollback failed. Cleanup warnings do not undo a committed batch. */
-    public function close(): array
+    public function close(bool $removeLockFiles = false): array
     {
         $warnings = [];
         if (!$this->recoveryRequired) {
@@ -136,7 +136,7 @@ final class OutputBatch
             }
         }
         foreach ($this->locks as $path => $handle) {
-            try { flock($handle, LOCK_UN); fclose($handle); }
+            try { Filesystem::closeLock($handle, $removeLockFiles ? $path : null); }
             catch (Throwable $error) { $warnings[] = 'Publication lock release failed: ' . $error->getMessage(); }
             finally { unset(self::$activeLocks[$path]); }
         }
@@ -185,8 +185,7 @@ final class OutputBatch
         if (!is_resource($handle)) { throw new RuntimeException('Cannot open publication lock.'); }
         try {
             if (!flock($handle, LOCK_EX | LOCK_NB)) { throw new RuntimeException('An output operation is already running.'); }
-            Filesystem::fileTarget($path); $opened = fstat($handle); $current = lstat($path);
-            if ($opened === false || $current === false || $opened['dev'] !== $current['dev'] || $opened['ino'] !== $current['ino']) {
+            if (!Filesystem::lockIsCurrent($path, $handle)) {
                 throw new RuntimeException('Publication lock changed during open.');
             }
             $this->locks[$path] = $handle; self::$activeLocks[$path] = true;

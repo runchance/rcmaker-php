@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace RC\Runtime;
 
+use RC\Cli\DesktopRuntime;
+use RuntimeException;
 use Workerman\Worker;
 
 /** @internal Adapt native lifecycle and command validation without changing Workerman sources. */
@@ -47,14 +49,65 @@ final class WorkermanLifecycle extends Worker
     {
         global $argv;
         self::$invalidMasterPid = false;
-        if (PHP_OS_FAMILY !== 'Windows' && in_array($argv[1] ?? '', ['start', 'restart'], true)
-            && class_exists(\RC\Helper\Cache\MemcacheStore::class, false)) {
-            \RC\Helper\Cache\MemcacheStore::prepareForFork();
+        if (PHP_OS_FAMILY !== 'Windows' && in_array($argv[1] ?? '', ['start', 'restart'], true)) {
+            if (DesktopRuntime::enabled()) {
+                try {
+                    self::registerDesktopWorker();
+                } catch (RuntimeException $error) {
+                    DesktopRuntime::error($error);
+                    fwrite(STDERR, $error->getMessage() . PHP_EOL);
+                    exit(1);
+                }
+            }
+            if (class_exists(\RC\Helper\Cache\MemcacheStore::class, false)) {
+                \RC\Helper\Cache\MemcacheStore::prepareForFork();
+            }
         }
         parent::runAll();
         if (self::$invalidMasterPid) {
             exit(1);
         }
+    }
+
+    /** Keep the native worker PID while starting the GUI in a fresh process image. */
+    private static function registerDesktopWorker(): void
+    {
+        $filename = function_exists('micro_get_self_filename') ? micro_get_self_filename() : ($_SERVER['SCRIPT_FILENAME'] ?? '');
+        $executable = realpath($filename);
+        if ($executable === false || !is_file($executable) || !is_executable($executable) || !function_exists('pcntl_exec')) {
+            throw new RuntimeException('Desktop startup requires an executable Micro binary and pcntl_exec.');
+        }
+
+        $desktop = new Worker();
+        $desktop->name = 'Desktop';
+        $desktop->reloadable = false;
+        $desktop->onWorkerStart = static function () use ($executable): void {
+            foreach ([SIGUSR1, SIGUSR2, SIGIOT, SIGIO] as $signal) {
+                pcntl_signal($signal, SIG_IGN);
+            }
+            if (function_exists('posix_setrlimit')) {
+                posix_setrlimit(POSIX_RLIMIT_CORE, 0, 0);
+            }
+            @pcntl_exec($executable, [DesktopRuntime::UNIX_GUI_COMMAND]);
+            DesktopRuntime::error(new RuntimeException('Cannot execute the Desktop GUI worker.'));
+            exit(1);
+        };
+
+        $onWorkerExit = self::$onWorkerExit;
+        self::$onWorkerExit = static function (Worker $worker, int $status, int $pid) use ($desktop, $onWorkerExit): void {
+            if ($worker === $desktop) {
+                unset(self::$pidMap[$worker->workerId][$pid]);
+            }
+            try {
+                if ($onWorkerExit !== null) {
+                    $onWorkerExit($worker, $status, $pid);
+                }
+            } finally {
+                if ($worker === $desktop && self::$status !== self::STATUS_SHUTDOWN) {
+                    self::stopGracefully();
+                }
+            }
+        };
     }
 
     /** Native late-static dispatch covers initial starts, reloads and replacement children without patching Workerman. */

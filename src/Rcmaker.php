@@ -19,6 +19,23 @@
 			if(static::shouldStartInteractive()){
 				exit(\RC\Cli\Interactive::run());
 			}
+			if(IS_CLI && !defined('IS_SCRIPT') && \RC\Cli\DesktopRuntime::enabled()){
+				$command = $GLOBALS['argv'][1] ?? '';
+				if(PHP_OS_FAMILY !== 'Windows' && $command === \RC\Cli\DesktopRuntime::UNIX_GUI_COMMAND){
+					exit(\RC\Cli\DesktopRuntime::run());
+				}
+				if(in_array(strtolower(trim((string)$command)), ['start', 'restart'], true)){
+					try{
+						\RC\Cli\DesktopRuntime::windowConfig();
+					}catch(\Throwable $error){
+						\RC\Cli\DesktopRuntime::error($error);
+						if(PHP_OS_FAMILY !== 'Windows'){
+							fwrite(STDERR, $error->getMessage() . PHP_EOL);
+						}
+						exit(1);
+					}
+				}
+			}
 			if(\RC\Cli\WindowsRuntime::shouldHandle()){
 				exit(\RC\Cli\WindowsRuntime::run());
 			}

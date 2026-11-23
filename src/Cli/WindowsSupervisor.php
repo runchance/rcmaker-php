@@ -34,6 +34,7 @@ final class WindowsSupervisor
     /** Start the configured replica plan and supervise only resources opened by this instance. */
     public function run(): int
     {
+        $result = 0;
         Filesystem::mkdir($this->directory);
         $this->lock = fopen($this->directory . '/supervisor.lock', 'c+b');
         if ($this->lock === false || !flock($this->lock, LOCK_EX | LOCK_NB)) { throw new RuntimeException('This project already has a Windows supervisor.'); }
@@ -61,6 +62,13 @@ final class WindowsSupervisor
                     $graceful = $state['exitcode'] === 0 && ($exit['owner'] ?? null) === $this->owner
                         && ($exit['pid'] ?? null) === $child['pid'] && ($exit['reason'] ?? null) === 'graceful';
                     $this->reap($slot);
+                    if (($target['mode'] ?? '') === 'desktop') {
+                        // The desktop window owns this packaged application's lifetime.
+                        $this->logExit($target, $state['exitcode'], $state['exitcode'] === 0 ? 'window_closed' : 'desktop_failed');
+                        $result = $state['exitcode'] === 0 ? 0 : 1;
+                        $this->stopping = true;
+                        break;
+                    }
                     if ($target['monitor'] && $state['exitcode'] === 0) {
                         try { $this->restartPlan(); }
                         catch (Throwable $error) {
@@ -82,7 +90,7 @@ final class WindowsSupervisor
                 }
                 usleep(100000);
             }
-            return 0;
+            return $result;
         } finally { $this->cleanup(); }
     }
 
@@ -105,7 +113,19 @@ final class WindowsSupervisor
         @unlink($this->instance . '/child-' . $slot . '.json');
         @unlink($this->instance . '/exit-' . $slot . '.json');
         $target = $this->targets[$slot]; $environment = getenv(); $environment['RCMAKER_WINDOWS_MANAGED'] = '1';
-        $process = proc_open(($this->commandFactory)($target), [0 => ['pipe', 'r'], 1 => STDOUT, 2 => STDERR], $pipes, null, $environment, ['bypass_shell' => true]);
+        $log = null;
+        if (DesktopRuntime::enabled()) {
+            // GUI-subsystem binaries have no console handles to inherit.
+            Filesystem::mkdir(runtime_path() . '/logs');
+            $log = @fopen(runtime_path() . '/logs/desktop-process.log', 'ab');
+            if (!is_resource($log)) { throw new RuntimeException('Cannot open Desktop process log.'); }
+        }
+        try {
+            $descriptors = [0 => ['pipe', 'r'], 1 => $log ?? STDOUT, 2 => $log ?? STDERR];
+            $process = proc_open(($this->commandFactory)($target), $descriptors, $pipes, null, $environment, ['bypass_shell' => true]);
+        } finally {
+            if (is_resource($log)) { fclose($log); }
+        }
         if (!is_resource($process)) { throw new RuntimeException('Unable to start Windows replica.'); }
         $pid = proc_get_status($process)['pid'];
         $this->children[$slot] = ['process' => $process, 'pid' => $pid];

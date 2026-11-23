@@ -10,7 +10,12 @@ use RuntimeException;
 final class ProcessRunner
 {
     /** Wait for the actual child exit; allowFailure controls exceptions, never the child's output. */
-    public static function run(array $command, ?string $workingDirectory = null, bool $allowFailure = false): int
+    public static function run(
+        array $command,
+        ?string $workingDirectory = null,
+        bool $allowFailure = false,
+        ?float $timeoutSeconds = null
+    ): int
     {
         // Casting PHP stdout/stderr streams can seek back and overwrite redirected logs.
         $process = proc_open(
@@ -23,6 +28,17 @@ final class ProcessRunner
         );
         if (!is_resource($process)) {
             throw new RuntimeException('Failed to start process: ' . self::display($command));
+        }
+        if ($timeoutSeconds !== null) {
+            $deadline = hrtime(true) / 1e9 + $timeoutSeconds;
+            while (proc_get_status($process)['running']) {
+                if (hrtime(true) / 1e9 >= $deadline) {
+                    proc_terminate($process, 9);
+                    proc_close($process);
+                    throw new RuntimeException('Command timed out: ' . self::display($command));
+                }
+                usleep(20000);
+            }
         }
         $exitCode = proc_close($process);
         if ($exitCode !== 0 && !$allowFailure) {

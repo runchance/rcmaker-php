@@ -13,6 +13,9 @@ require_once __DIR__ . '/EncryptionSources.php';
 require_once __DIR__ . '/LegacyFontAssets.php';
 require_once __DIR__ . '/BuildStaticAssets.php';
 require_once __DIR__ . '/BuildComponents.php';
+require_once __DIR__ . '/DesktopPackage.php';
+require_once __DIR__ . '/MacosDesktopBundle.php';
+require_once __DIR__ . '/OutputBatch.php';
 
 final class BuildBinary
 {
@@ -54,6 +57,7 @@ final class BuildBinary
         '/vendor/runchance/rcmaker-php/data',
         '/vendor/runchance/rcmaker-php/official',
         '/vendor/runchance/rcmaker-php/resources/project',
+        '/config/desktop_build.php',
         '/config/static_assets_build.php',
     ];
 
@@ -153,6 +157,11 @@ final class BuildBinary
         $platform = ArtifactRepository::normalizePlatform((string)($options['platform'] ?? 'auto'));
         $arch = ArtifactRepository::normalizeArch((string)($options['arch'] ?? 'auto'));
         ArtifactRepository::assertTarget($platform, $arch);
+        $mode = strtolower(trim((string)($options['mode'] ?? 'cli')));
+        if (!in_array($mode, ['cli', 'desktop'], true)) {
+            throw new RuntimeException('Binary mode must be cli or desktop.');
+        }
+        $desktop = $mode === 'desktop' ? DesktopPackage::select($rootPath, $options['desktop-app'] ?? null) : null;
         $encrypt = (bool)($options['encrypt'] ?? false);
         $componentProfile = $options['component-profile'] ?? null;
         if ($componentProfile !== null && !is_array($componentProfile)) {
@@ -163,9 +172,9 @@ final class BuildBinary
         $customIni = self::resolveCustomIni((string)($options['custom-ini'] ?? ''), $rootPath);
         $excludePaths = Filesystem::parseExcludePaths((string)($options['exclude-files'] ?? ''));
         $buildDir = $rootPath . DIRECTORY_SEPARATOR . 'build';
-        $binaryName = $platform === 'windows' ? 'rcmaker.exe' : 'rcmaker.bin';
+        $binaryName = ($mode === 'desktop' ? 'rcmaker-desktop' : 'rcmaker') . ($platform === 'windows' ? '.exe' : '.bin');
         $entryFile = 'index.php';
-        $repository = new ArtifactRepository($output);
+        $repository = new ArtifactRepository($output, removeLockFiles: true);
 
         if (Filesystem::isLinkPath($buildDir)) {
             throw new RuntimeException('Build directory must not be a symbolic link or junction.');
@@ -173,22 +182,50 @@ final class BuildBinary
         Filesystem::mkdir($buildDir);
         $buildDir = Filesystem::resolvePath($buildDir);
         $binaryPath = Filesystem::fileTarget($buildDir . DIRECTORY_SEPARATOR . $binaryName);
+        $bundlePath = $desktop !== null && $platform === 'macos' ? $buildDir . '/' . MacosDesktopBundle::NAME : null;
+        $bundleZipPath = $bundlePath !== null && PHP_OS_FAMILY === 'Windows' ? $bundlePath . '.zip' : null;
         $key = PHP_OS_FAMILY === 'Windows' ? strtolower($binaryPath) : $binaryPath;
         if (isset(self::$activeOutputs[$key])) {
             throw new RuntimeException('A binary build is already running for this output.');
         }
-        $lock = self::lockOutput($buildDir, $binaryName);
+        $lockPath = Filesystem::fileTarget($buildDir . '/.rcmaker-output-' . substr(hash('sha256', $binaryName), 0, 24) . '.lock');
+        $lock = self::lockOutput($lockPath);
         self::$activeOutputs[$key] = true;
+        $publication = $bundlePath === null ? null : new OutputBatch();
         $workDir = $pharPath = $temporaryBinary = null;
         $phar = $stream = null;
         $failure = null;
         $staticProtection = null;
         try {
+            $preparedBinary = $binaryPath;
+            $preparedBundle = $preparedZip = null;
+            if ($publication !== null) {
+                $preparedBinary = $publication->stage($binaryPath, false, true, false);
+                $preparedBundle = $publication->stage($bundlePath, true, MacosDesktopBundle::canReplace($bundlePath));
+                if ($bundleZipPath !== null) {
+                    $preparedZip = $publication->stage($bundleZipPath, false, true);
+                }
+            }
             $candidate = $buildDir . DIRECTORY_SEPARATOR . '.rcmaker-build-' . bin2hex(random_bytes(12));
             if (!@mkdir($candidate, 0700)) {
                 throw new RuntimeException('Cannot create a private binary-build workspace.');
             }
             $workDir = $candidate;
+            $sfxArchive = ArtifactRepository::microArchive($version, $platform, $arch, $desktop !== null);
+            if ($desktop !== null && trim((string)($options['micro-sfx'] ?? '')) !== '') {
+                $sfxPath = DesktopPackage::overrideMicro($rootPath, $arch, (string)$options['micro-sfx'], $platform);
+                self::emit($output, 'Use explicitly selected Desktop Micro SFX ...');
+            } else {
+                $sfxPath = $repository->ensure(
+                    $sfxArchive,
+                    'micro.sfx',
+                    self::artifactTarget($buildDir, $workDir, substr($sfxArchive, 0, -4) . '.sfx')
+                );
+            }
+            if ($desktop !== null && !DesktopPackage::verifyMicro($sfxPath, $workDir, $platform, $arch)) {
+                self::emit($output, 'Desktop extension verification will run when the executable starts on the target system.');
+            }
+
             $stagingDir = $workDir . DIRECTORY_SEPARATOR . 'source';
             $pharPath = $workDir . DIRECTORY_SEPARATOR . 'payload.phar';
             Filesystem::mkdir($stagingDir);
@@ -205,6 +242,16 @@ final class BuildBinary
             );
             if (!is_file($stagingDir . DIRECTORY_SEPARATOR . $entryFile)) {
                 throw new RuntimeException("Build entry {$entryFile} is missing or excluded.");
+            }
+            if ($desktop !== null) {
+                if (!is_file($stagingDir . '/' . $desktop['index'])) {
+                    throw new RuntimeException('Desktop index page was excluded from the build: ' . $desktop['index']);
+                }
+                $desktopSettings = ['mode' => 'desktop', 'app' => $desktop['app'], 'url' => $desktop['url']];
+                $source = "<?php\n\nreturn " . var_export($desktopSettings, true) . ";\n";
+                if (file_put_contents($stagingDir . '/config/desktop_build.php', $source) !== strlen($source)) {
+                    throw new RuntimeException('Cannot stage Desktop package settings.');
+                }
             }
             $componentStubs = BuildComponents::prepare($stagingDir, $componentPlan);
             if ($componentPlan['mode'] === 'custom') {
@@ -245,6 +292,7 @@ final class BuildBinary
             $stub = "#!/usr/bin/env php\n"
                 . "<?php\n"
                 . "define('IN_PHAR', true);\n"
+                . ($preparedBundle === null ? '' : MacosDesktopBundle::bootstrap())
                 . "Phar::mapPhar('rcmaker');\n"
                 . "require 'phar://rcmaker/{$entryFile}';\n"
                 . "__HALT_COMPILER();\n";
@@ -252,20 +300,17 @@ final class BuildBinary
             $phar->stopBuffering();
             $phar = null;
 
-            $sfxArchive = ArtifactRepository::microArchive($version, $platform, $arch);
-            $sfxPath = $repository->ensure(
-                $sfxArchive,
-                'micro.sfx',
-                self::artifactTarget($buildDir, $workDir, substr($sfxArchive, 0, -4) . '.sfx')
-            );
-
             self::emit($output, 'Combine Micro SFX and Phar payload ...');
             clearstatcache(true, $sfxPath);
             clearstatcache(true, $pharPath);
-            $expectedBytes = filesize($sfxPath) + filesize($pharPath)
+            $sfxBytes = filesize($sfxPath);
+            $expectedBytes = $sfxBytes + filesize($pharPath)
                 + ($customIni === '' ? 0 : 8 + strlen($customIni));
-            [$temporaryBinary, $stream] = Filesystem::temporaryFile($binaryPath, 'rcmaker-binary');
+            [$temporaryBinary, $stream] = Filesystem::temporaryFile($preparedBinary, 'rcmaker-binary');
             Filesystem::copyFileToStream($sfxPath, $stream);
+            if ($desktop !== null && $platform === 'windows') {
+                DesktopPackage::windowsGuiSubsystem($stream, $sfxBytes);
+            }
             if ($customIni !== '') {
                 Filesystem::writeToStream(
                     $stream,
@@ -284,8 +329,16 @@ final class BuildBinary
             // Cleanup can still fail on Windows open handles. Do it before the single publication point.
             self::cleanupBuild($pharPath, $workDir, null);
             $pharPath = $workDir = null;
-            Filesystem::publishFile($temporaryBinary, $binaryPath);
+            Filesystem::publishFile($temporaryBinary, $preparedBinary);
             $temporaryBinary = null;
+            if ($publication !== null) {
+                $title = (string) (\RC\Config::get('desktop', 'title') ?? 'rcmaker Desktop');
+                MacosDesktopBundle::write($preparedBundle, $preparedBinary, $rootPath, $title);
+                if ($preparedZip !== null) {
+                    MacosDesktopBundle::archive($preparedBundle, $preparedZip);
+                }
+                $publication->commit();
+            }
         } catch (Throwable $error) {
             $failure = $error;
             throw $error;
@@ -297,7 +350,11 @@ final class BuildBinary
             }
             try { self::cleanupBuild($pharPath, $workDir, $temporaryBinary); }
             catch (Throwable $error) { $cleanupError ??= $error; }
-            try { @flock($lock, LOCK_UN); fclose($lock); }
+            foreach ($publication?->close(removeLockFiles: true) ?? [] as $warning) {
+                try { self::emit($output, $warning); }
+                catch (Throwable) {}
+            }
+            try { Filesystem::closeLock($lock, $lockPath); }
             catch (Throwable $error) { $cleanupError ??= $error; }
             finally { unset(self::$activeOutputs[$key]); }
             if ($cleanupError !== null) {
@@ -309,12 +366,19 @@ final class BuildBinary
         }
         // A callback failure after this commit point cannot roll back the successfully published program.
         self::emit($output, 'Binary saved to: ' . $binaryPath);
+        if ($bundlePath !== null) {
+            self::emit($output, 'macOS Desktop application saved to: ' . $bundlePath);
+        }
+        if ($bundleZipPath !== null) {
+            self::emit($output, 'macOS Desktop ZIP saved to: ' . $bundleZipPath);
+        }
 
         return [
             'path' => $binaryPath,
             'platform' => $platform,
             'arch' => $arch,
             'php' => $version,
+            'mode' => $mode,
             'encrypted' => $encrypt,
             'component_profile' => [
                 'mode' => $componentPlan['mode'],
@@ -324,13 +388,15 @@ final class BuildBinary
                 'excluded_libraries' => $componentPlan['excluded_libraries'],
                 'disabled_entries' => $componentStubs,
             ],
-        ] + ($staticProtection === null ? [] : ['static_encryption' => $staticProtection]);
+        ] + ($desktop === null ? [] : ['desktop_app' => $desktop['app'], 'desktop_url' => $desktop['url']])
+          + ($bundlePath === null ? [] : ['macos_app_path' => $bundlePath])
+          + ($bundleZipPath === null ? [] : ['macos_app_zip' => $bundleZipPath])
+          + ($staticProtection === null ? [] : ['static_encryption' => $staticProtection]);
     }
 
-    /** Keep cooperative output locks stable; another process must not publish the same output concurrently. */
-    private static function lockOutput(string $buildDir, string $binaryName)
+    /** Hold the output lock until publication and cleanup are complete. */
+    private static function lockOutput(string $path)
     {
-        $path = Filesystem::fileTarget($buildDir . '/.rcmaker-output-' . substr(hash('sha256', $binaryName), 0, 24) . '.lock');
         $lock = @fopen($path, 'x+b');
         if (!is_resource($lock)) { $lock = @fopen($path, 'r+b'); }
         if (!is_resource($lock)) { throw new RuntimeException('Cannot open the binary-build output lock.'); }
@@ -338,9 +404,7 @@ final class BuildBinary
             if (!flock($lock, LOCK_EX | LOCK_NB)) {
                 throw new RuntimeException('A binary build is already running for this output.');
             }
-            Filesystem::fileTarget($path);
-            $opened = fstat($lock); $current = lstat($path);
-            if ($opened === false || $current === false || $opened['dev'] !== $current['dev'] || $opened['ino'] !== $current['ino']) {
+            if (!Filesystem::lockIsCurrent($path, $lock)) {
                 throw new RuntimeException('Binary-build lock changed during open.');
             }
             return $lock;

@@ -82,15 +82,53 @@ final class Interactive
     private static function buildBinary(): void
     {
         self::section('构建二进制可执行文件');
+        $mode = self::select('运行模式', [
+            '1' => ['cli', 'CLI / 控制台（默认）'],
+            '2' => ['desktop', 'Desktop / 原生 WebView 窗口'],
+        ], '1');
         $platform = self::platform();
         $arch = self::arch();
+        if ($mode === 'desktop') {
+            ArtifactRepository::assertTarget(
+                ArtifactRepository::normalizePlatform($platform),
+                ArtifactRepository::normalizeArch($arch)
+            );
+        }
         $version = self::phpVersion();
+        $microSfx = $mode === 'desktop'
+            ? self::ask('Desktop Micro SFX 本地路径（留空则从官方产物仓库获取）', '')
+            : '';
+        $desktopApp = null;
+        if ($mode === 'desktop') {
+            $available = DesktopPackage::applications(self::rootPath());
+            if ($available === []) { throw new RuntimeException('Desktop 需要至少一个可用的静态应用。'); }
+            $names = array_keys($available);
+            $config = \RC\Config::get('app') ?? [];
+            $desktopConfig = \RC\Config::get('desktop') ?? [];
+            $preferred = is_array($desktopConfig) ? ($desktopConfig['app'] ?? null) : null;
+            if (!is_string($preferred) || !isset($available[$preferred])) {
+                $preferred = null;
+                foreach ($names as $name) {
+                    if (($config['app'][$name]['desktop'] ?? false) === true) { $preferred = $name; break; }
+                }
+            }
+            $preferred ??= $names[0];
+            $choices = [];
+            foreach ($names as $i => $name) {
+                $choices[(string)($i + 1)] = [$name, $name . ' — ' . $available[$name]['directory']];
+            }
+            $default = (string)(array_search($preferred, $names, true) + 1);
+            $desktopApp = self::select('Desktop 静态应用', $choices, $default);
+        }
         $components = self::buildComponentSelection();
         $exclude = self::ask('额外排除文件或目录，多个路径用逗号分隔', '');
         $encrypt = self::confirm('是否加密项目源码', false);
         $staticEncryption = self::buildStaticSelection();
         $customIni = self::ask('自定义 php.ini 内容或 ini 文件路径', '');
         $options = [
+            'mode' => $mode,
+            'desktop-app' => $desktopApp,
+            'micro-sfx' => $microSfx,
             'platform' => $platform,
             'arch' => $arch,
             'with-php' => $version,
@@ -102,6 +140,9 @@ final class Interactive
         ];
 
         self::summary([
+            '运行模式' => $mode,
+            'Desktop 页面' => $mode === 'desktop' ? $desktopApp : '不适用',
+            'Desktop Micro SFX' => $mode === 'desktop' ? ($microSfx !== '' ? $microSfx : '官方产物仓库') : '不适用',
             '操作系统' => $platform,
             '架构' => $arch,
             'PHP 版本' => $version,
@@ -131,7 +172,7 @@ final class Interactive
             if (!self::confirm('仅本次使用选择的组件继续构建（不保存）', false)) { return; }
         }
         $result = BuildBinary::execute(self::rootPath(), $options, self::outputCallback());
-        self::success('构建完成：' . $result['path']);
+        self::success('构建完成：' . ($result['macos_app_path'] ?? $result['path']));
     }
 
     /** Reuse saved choices; core capabilities stay available and shared libraries are resolved by the builder. */
