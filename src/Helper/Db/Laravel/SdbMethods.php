@@ -288,11 +288,12 @@ trait SdbMethods
         $query = $config['query'] ?? [];
         if (!is_array($query)) { throw new \InvalidArgumentException('Pagination query must be an array.'); }
         unset($query[$pageName]);
-        $extra = http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        $extra = \RC\Helper\HttpQueryParameters::encode($query, PHP_QUERY_RFC3986);
         if ($extra !== '') { $path .= (str_contains($path, '?') ? '&' : '?') . $extra; }
         if (!str_contains($path, '[PAGE]')) { $path .= (str_contains($path, '?') ? '&' : '?') . rawurlencode($pageName) . '=[PAGE]'; }
         $fragment = array_key_exists('fragment', $config) ? rawurlencode((string) $config['fragment']) : $existingFragment;
         if ($fragment !== '') { $path .= '#' . $fragment; }
         return new \RC\Helper\Paginator($total, $size, $page, $path, $rows, $more);
     }
+
 }

@@ -14,7 +14,7 @@ require_once __DIR__ . '/ArtifactBinary.php';
 final class ArtifactRepository
 {
     public const BASE_URL = 'https://rcmaker.runchance.com/download';
-    public const DEFAULT_PHP_VERSION = '8.5';
+    public const DEFAULT_PHP_VERSION = '8.6';
 
     private $output;
     private string $baseUrl;
@@ -39,8 +39,9 @@ final class ArtifactRepository
     public static function normalizePhpVersion(string $version): string
     {
         $version = trim($version);
-        if (!in_array($version, self::phpVersions(), true)) {
-            throw new InvalidArgumentException('No published PHP artifact for version: ' . $version . '; available series: ' . implode(', ', self::phpVersions()));
+        // Explicit PHP 8.5 selection remains valid for legacy callers.
+        if ($version !== '8.5' && !in_array($version, self::phpVersions(), true)) {
+            throw new InvalidArgumentException('Unsupported PHP artifact series: ' . $version . '; supported series: 8.5, ' . implode(', ', self::phpVersions()));
         }
         return $version;
     }
@@ -99,18 +100,26 @@ final class ArtifactRepository
         }
     }
 
-    public static function runtimeArchive(string $version, string $platform, string $arch, bool $desktop = false): string
+    public static function runtimeArchive(string $version, string $platform, string $arch, bool $desktop = false, bool $origin = false): string
     {
         [$version, $platform, $arch] = self::target($version, $platform, $arch);
-        $variant = $desktop && $platform === 'linux' ? '-desktop' : '';
+        $variant = self::archiveVariant($version, $platform, $desktop, $origin);
         return "php{$version}-{$platform}{$variant}-{$arch}.zip";
     }
 
-    public static function microArchive(string $version, string $platform, string $arch, bool $desktop = false): string
+    public static function microArchive(string $version, string $platform, string $arch, bool $desktop = false, bool $origin = false): string
     {
         [$version, $platform, $arch] = self::target($version, $platform, $arch);
-        $variant = $desktop && $platform === 'linux' ? '-desktop' : '';
+        $variant = self::archiveVariant($version, $platform, $desktop, $origin);
         return "php{$version}-micro-{$platform}{$variant}-{$arch}.zip";
+    }
+
+    private static function archiveVariant(string $version, string $platform, bool $desktop, bool $origin): string
+    {
+        if ($desktop) { return $platform === 'linux' ? '-desktop' : ''; }
+        if (!$origin) { return ''; }
+        if ($version === '8.5') { throw new InvalidArgumentException('Origin runtime artifacts are available for the latest PHP series only.'); }
+        return '-origin';
     }
 
     public static function beastArchive(string $platform, string $arch): string
@@ -267,17 +276,21 @@ final class ArtifactRepository
     /** Bind names to the actual published layout, never an arbitrary ZIP entry or URL path. */
     private static function identity(string $archive, string $entry): array
     {
-        if (preg_match('/\Aphp([0-9]+\.[0-9]+)(-micro)?-(linux(?:-desktop)?|macos|windows)-(x86_64|aarch64)\.zip\z/D', $archive, $match)) {
+        if (preg_match('/\Aphp([0-9]+\.[0-9]+)(-micro)?-(linux(?:-desktop)?|macos|windows)(-origin)?-(x86_64|aarch64)\.zip\z/D', $archive, $match)) {
             self::normalizePhpVersion($match[1]);
+            $origin = $match[4] === '-origin';
+            if ($origin && ($match[1] === '8.5' || $match[3] === 'linux-desktop')) {
+                throw new InvalidArgumentException('Unsupported origin runtime artifact variant.');
+            }
             $platform = $match[3] === 'linux-desktop' ? 'linux' : $match[3];
-            $arch = $match[4];
+            $arch = $match[5];
             $expected = $match[2] === '-micro' ? 'micro.sfx' : self::runtimeEntry($platform);
         } elseif (preg_match('/\Arcmakerbeast-(linux|macos|windows)-(x86_64|aarch64)\.zip\z/D', $archive, $match)) {
-            $platform = $match[1]; $arch = $match[2]; $expected = self::beastEntry($platform);
+            $platform = $match[1]; $arch = $match[2]; $expected = self::beastEntry($platform); $origin = false;
         } else { throw new InvalidArgumentException('Unsupported artifact archive name.'); }
         self::assertTarget($platform, $arch);
         if ($entry !== $expected) { throw new InvalidArgumentException('Artifact archive and entry do not match.'); }
-        return ['platform' => $platform, 'arch' => $arch];
+        return ['platform' => $platform, 'arch' => $arch, 'origin' => $origin];
     }
 
     /** Legacy copies may lose their owner execute bit; do not broaden an existing cache's other permissions. */

@@ -278,6 +278,8 @@ final class WindowsRuntime
             $worker->count = self::$handoff['count'];
             WindowsSupervisor::configureChild($worker, self::$handoff, $config['context'] ?? []);
         }
+        // Apply the native event backend to both APP and custom-process children.
+        Worker::$eventLoopClass = self::workermanEventLoopName();
         Worker::runAll();
         throw new RuntimeException('Workerman returned before the Windows worker could keep running; see the Workerman startup diagnostic or worker log.');
     }

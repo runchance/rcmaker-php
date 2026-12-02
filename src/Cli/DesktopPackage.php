@@ -115,25 +115,25 @@ final class DesktopPackage
     public static function overrideMicro(string $root, string $arch, string $path, string $platform = 'windows'): string
     {
         if (trim($path) === '') {
-            throw new RuntimeException('The Desktop Micro SFX override path is empty.');
+            throw new RuntimeException('The Micro SFX override path is empty.');
         }
         $file = Filesystem::resolvePath($path, $root);
         if (!is_file($file) || Filesystem::isLinkPath($file)) {
-            throw new RuntimeException('The selected Desktop Micro SFX must be an existing regular file.');
+            throw new RuntimeException('The selected Micro SFX must be an existing regular file.');
         }
         ArtifactBinary::assertTarget($file, $platform, $arch);
         return $file;
     }
 
-    /** Run only a capability probe in the target SFX. Cross-target bundles verify at startup. */
-    public static function verifyMicro(string $sfx, string $workDir, string $platform, string $arch): bool
+    /** Probe the required desktop or source-encryption capability in a matching host runtime. */
+    public static function verifyMicro(string $sfx, string $workDir, string $platform, string $arch, bool $sourceEncryption = false): bool
     {
         if ($platform !== ArtifactRepository::currentPlatform() || $arch !== ArtifactRepository::normalizeArch('auto')
             || !function_exists('proc_open') || !defined('STDIN')) {
             return false;
         }
 
-        $probe = $workDir . ($platform === 'windows' ? '/desktop-probe.exe' : '/desktop-probe');
+        $probe = $workDir . ($sourceEncryption ? '/encryption-probe' : '/desktop-probe') . ($platform === 'windows' ? '.exe' : '');
         $stream = fopen($probe, 'xb');
         if (!is_resource($stream)) {
             throw new RuntimeException('Cannot create the Desktop Micro capability probe.');
@@ -142,6 +142,9 @@ final class DesktopPackage
             Filesystem::copyFileToStream($sfx, $stream);
             Filesystem::writeToStream($stream, <<<'PHP'
 <?php
+if (($argv[1] ?? '') === 'php-encryption') {
+    exit(extension_loaded('rcmakerbeast') ? 70 : 73);
+}
 if (!extension_loaded('rcdesktop') || !class_exists(\RcDesktop\Window::class, false)) {
     exit(71);
 }
@@ -159,7 +162,9 @@ PHP);
         }
 
         $command = [$probe];
-        if ($platform === 'windows' && (Config::get('desktop', 'show_on_ready') ?? true) === true) {
+        if ($sourceEncryption) {
+            $command[] = 'php-encryption';
+        } elseif ($platform === 'windows' && (Config::get('desktop', 'show_on_ready') ?? true) === true) {
             $command[] = 'show_on_ready';
         }
         try {
@@ -171,6 +176,7 @@ PHP);
             70 => true,
             71 => throw new RuntimeException('Desktop is not supported by the selected Micro SFX: the rcdesktop extension is missing.'),
             72 => throw new RuntimeException('Desktop requires a target Micro SFX with rcdesktop show_on_ready support.'),
+            73 => throw new RuntimeException('PHP source encryption requires an RCMAKER Micro runtime with the rcmakerbeast extension. Check the selected runtime package.'),
             default => false,
         };
     }

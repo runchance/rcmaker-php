@@ -20,6 +20,59 @@ abstract class AbstractObjectPool extends \Mix\ObjectPool\AbstractObjectPool
         parent::__construct($dialer, $maxOpen, $maxIdle, $maxLifetime, $waitTimeout);
     }
 
+    /** Keep the upstream in-flight accounting without deprecated spl_object_hash() calls. */
+    protected function createConnection(): object
+    {
+        $dial = function (): object {
+            $connection = $this->dialer->dial();
+            $connection->pool = $this;
+            $connection->createTime = time();
+            return $connection;
+        };
+        $id = spl_object_id($dial);
+        $this->actives[$id] = '';
+        try {
+            return $dial();
+        } finally {
+            unset($this->actives[$id]);
+        }
+    }
+
+    public function borrow(): object
+    {
+        if ($this->getIdleNumber() > 0 || ($this->maxOpen && $this->getTotalNumber() >= $this->maxOpen)) {
+            $connection = $this->pop();
+        } else {
+            $connection = $this->createConnection();
+        }
+        $this->actives[spl_object_id($connection)] = '';
+        if ($this->maxLifetime && $connection->createTime + $this->maxLifetime <= time()) {
+            $this->discard($connection);
+            return $this->borrow();
+        }
+        return $connection;
+    }
+
+    public function return(object $connection): bool
+    {
+        $id = spl_object_id($connection);
+        if (!isset($this->actives[$id])) {
+            return false;
+        }
+        unset($this->actives[$id]);
+        return $this->push($connection);
+    }
+
+    public function discard(object $connection): bool
+    {
+        $id = spl_object_id($connection);
+        if (!isset($this->actives[$id])) {
+            return false;
+        }
+        unset($this->actives[$id]);
+        return $this->push($this->createConnection());
+    }
+
     /** Preserve the legacy RC exception while keeping upstream timeout behavior. */
     protected function pop(): object
     {

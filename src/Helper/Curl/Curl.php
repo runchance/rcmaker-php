@@ -158,7 +158,7 @@ class Curl extends \Curl\Curl
         if ((!is_string($url) && !$url instanceof \Stringable) || parse_url((string) $url) === false) {
             throw new \InvalidArgumentException('Invalid request URL.');
         }
-        parent::setUrl((string) $url, $mixed_data);
+        parent::setUrl((string) $url, is_array($mixed_data) ? \RC\Helper\HttpQueryParameters::encode($mixed_data) : $mixed_data);
     }
 
     /** Fail closed for unsupported TLS/SOCKS policies before upstream stores an option. */

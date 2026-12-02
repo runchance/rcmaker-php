@@ -14,8 +14,8 @@ RCMAKER is a resident-memory PHP application framework focused on fast delivery.
 
 | Capability | Benefit |
 | --- | --- |
-| Resident-memory Workerman runtime | Avoid repeated initialization for high-frequency HTTP requests and long-running tasks |
-| Standalone delivery | Package for supported Linux, macOS and Windows targets; optionally omit unused bundled components |
+| Resident-memory runtime | Avoid repeated initialization for high-frequency HTTP requests and long-running tasks |
+| CLI and desktop delivery | Package for supported Linux, macOS and Windows targets. From v1.1.0, a desktop build can open a static application in a native WebView |
 | PHP and static asset protection | Keep development sources readable and protect the build when needed |
 | Multiple applications and process groups | Separate ports, worker counts and restart policies, or share a group |
 | Static applications and preloading | Preload before fork on Linux and per application group on Windows |
@@ -50,6 +50,10 @@ php index.php start
 
 Use `php index.php interact` for delivery tools and optional RCMAKER AI DevKit installation. Keep business code driver-independent when moving from Windows/SQLite/File development to Linux/MySQL/PostgreSQL/Redis production.
 
+The PHP 8.6 one-command installer offers two runtime choices: `1` for the [official runtime (origin)](https://rcmaker.runchance.com/doc/#/md/download), the default without RCMAKER-specific extensions, or `2` for the RCMAKER-extended runtime. Pressing Enter or running without an interactive terminal selects origin. See the [installation guide](https://rcmaker.runchance.com/doc/#/md/install) for commands. Use origin for ordinary PHP installations and CLI builds without PHP source encryption or Desktop mode, and the RCMAKER-extended runtime for PHP source encryption and every Desktop build. Static asset encryption does not affect runtime selection. The framework still supports PHP 8.5.12+, while older download series are no longer maintained.
+
+After the first successful build, `config/build.conf` stores all build options. On subsequent interactive builds, accept the previous configuration to build immediately or decline to run the wizard again. Optional component settings remain in `config/build.php`.
+
 ## Online Guides
 
 - [Installation](https://rcmaker.runchance.com/doc/#/md/install)
@@ -57,6 +61,9 @@ Use `php index.php interact` for delivery tools and optional RCMAKER AI DevKit i
 - [Legacy Project Migration](https://rcmaker.runchance.com/doc/#/md/migration.en)
 - [Application Process Groups](https://rcmaker.runchance.com/doc/#/md/app-process)
 - [Interactive Tools](https://rcmaker.runchance.com/doc/#/md/interact)
+- [Desktop packaging (Chinese)](https://rcmaker.runchance.com/doc/#/md/desktop)
+- [Project layout (Chinese)](https://rcmaker.runchance.com/doc/#/md/directory)
 - [Component Builds](https://rcmaker.runchance.com/doc/#/md/build-components.en)
+- [PHP 8.6 Runtime Downloads (Chinese)](https://rcmaker.runchance.com/doc/#/md/download)
 
 Do not overwrite an existing `.env`, configuration or vendor tree to migrate. Preview the dependency change, keep the generated backup and validate a separate project copy before production deployment.

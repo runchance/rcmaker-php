@@ -14,8 +14,8 @@ RCMAKER 是面向快速交付的 PHP 常驻内存应用框架。继续使用熟�
 
 | 能力 | 带来的价值 |
 | --- | --- |
-| 常驻内存，高效并发 | 减少每次请求的重复加载与初始化，基于 Workerman 处理高频接口和长期运行任务 |
-| 独立程序交付 | 打包 PHP、代码和依赖；支持 Linux、macOS、Windows，可按需精简内置组件 |
+| 常驻内存，高效并发 | 减少每次请求的重复加载与初始化，适用于高频接口和长期运行任务 |
+| CLI 与桌面交付 | 打包 PHP、代码和依赖，支持 Linux、macOS、Windows。v1.1.0 起可把静态应用加载到原生 WebView 窗口 |
 | 源码与静态资源保护 | 按需加密 PHP 和静态资源，源码开发、打包保护，便于产品分发 |
 | 多应用与独立进程组 | 按业务配置端口、进程数和重启策略；多个应用也可共享一组进程 |
 | 静态应用与预热 | 支持独立静态站点；Linux fork 前全局预热，Windows 按应用进程组预热 |
@@ -54,6 +54,10 @@ php index.php start
 php index.php interact
 ```
 
+官网一键安装脚本提供 PHP 8.6 的运行时选择：`1` 为[官方运行时（origin）](https://rcmaker.runchance.com/doc/#/md/download)，默认安装且不含 RCMAKER 相关扩展；`2` 为 RCMAKER 扩展运行时。直接回车或在无交互终端运行时默认 origin，具体命令见[安装与启动](https://rcmaker.runchance.com/doc/#/md/install)。普通 PHP 环境及未启用 PHP 源码加密、未启用 Desktop 的 CLI 打包使用 origin；PHP 源码加密和所有 Desktop 打包使用 RCMAKER 扩展运行时。静态资源加密不影响运行时选择；框架仍兼容 PHP 8.5.12+，旧系列下载不再维护。
+
+首次成功打包后，项目 `config/build.conf` 保存完整打包选项。再次交互打包会先询问是否沿用，确认后直接构建，否则重新进入向导；组件精简配置继续保存在 `config/build.php`。
+
 开发环境可以使用 SQLite / File，Linux 生产环境按配置切换 MySQL、PostgreSQL、Redis，不把驱动写死在业务代码中。需要 AI 辅助开发时，可在 `interact` 中安装 RCMAKER AI DevKit。
 
 ## 操作手册
@@ -65,6 +69,8 @@ php index.php interact
 | 从旧 rcmaker / rcmaker-framework 切换 | [老项目迁移步骤](https://rcmaker.runchance.com/doc/#/md/migration) |
 | 编写业务与使用内置组件 | [5 分钟开始](https://rcmaker.runchance.com/doc/#/md/quick-start) · [组件手册](https://rcmaker.runchance.com/doc/) |
 | 拆分动态、静态应用 | [应用进程组](https://rcmaker.runchance.com/doc/#/md/app-process) · [静态预热](https://rcmaker.runchance.com/doc/#/md/static-directory) |
-| 打包与部署产品 | [交互式项目工具](https://rcmaker.runchance.com/doc/#/md/interact) · [按需打包](https://rcmaker.runchance.com/doc/#/md/build-components) |
+| 打包与部署产品 | [交互式项目工具](https://rcmaker.runchance.com/doc/#/md/interact) · [按需打包](https://rcmaker.runchance.com/doc/#/md/build-components) · [PHP 8.6 运行时下载](https://rcmaker.runchance.com/doc/#/md/download) |
+| 交付桌面窗口 | [打包桌面应用](https://rcmaker.runchance.com/doc/#/md/desktop) |
+| 组织应用、业务函数和公共模型 | [项目目录](https://rcmaker.runchance.com/doc/#/md/directory) · [模型](https://rcmaker.runchance.com/doc/#/md/db/model) |
 
 老项目不要直接覆盖 `.env`、配置或替换 `vendor/`。迁移工具只调整依赖清单并保留备份，先在项目副本中验证，再发布。

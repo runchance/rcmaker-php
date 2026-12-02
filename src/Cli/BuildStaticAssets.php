@@ -16,6 +16,17 @@ final class BuildStaticAssets
 {
     public const CONFIG = 'static_assets_build.php';
 
+    /** Refresh build inputs from application settings instead of persisting directories or cipher objects. */
+    public static function configuredApplications(string $root): array
+    {
+        $config = \RC\Config::get('app') ?? [];
+        $worker = \RC\Config::get('worker') ?? [];
+        foreach (['enable_static_file', 'document_root'] as $key) {
+            if (!array_key_exists($key, $config) && array_key_exists($key, $worker)) { $config[$key] = $worker[$key]; }
+        }
+        return self::applications($root, $config);
+    }
+
     /** Resolve configured application roots through public_path(), retaining logical paths for the package collector. */
     public static function applications(string $root, #[\SensitiveParameter] array $config): array
     {

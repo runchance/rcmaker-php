@@ -67,6 +67,19 @@ final class WorkermanLifecycle extends Worker
         if (self::$invalidMasterPid) {
             exit(1);
         }
+        if (PHP_OS_FAMILY === 'Linux' && getenv('RCMAKER_SYSTEMD') === '1') {
+            fwrite(STDERR, '[systemd] Workerman returned unexpectedly; check the Workerman log for a startup error.' . PHP_EOL);
+            exit(1);
+        }
+    }
+
+    /** Keep systemd-owned Linux workers in the foreground even when CLI parsing enabled -d. */
+    protected static function daemonize(): void
+    {
+        if (PHP_OS_FAMILY === 'Linux' && getenv('RCMAKER_SYSTEMD') === '1') {
+            static::$daemonize = false;
+        }
+        parent::daemonize();
     }
 
     /** Keep the native worker PID while starting the GUI in a fresh process image. */

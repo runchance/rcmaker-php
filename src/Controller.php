@@ -204,7 +204,7 @@ class Controller{
 		if(!is_array($extensions)){
 			$extensions = ['css', 'js', 'html', 'htm', 'json', 'svg', 'txt', 'xml'];
 		}
-		$extensions = array_map(function ($extension) {
+		$extensions = array_map(static function ($extension) {
 			return ltrim(strtolower(trim((string)$extension)), '.');
 		}, $extensions);
 		$extensions = array_values(array_filter(array_unique($extensions), 'strlen'));
@@ -932,7 +932,7 @@ class Controller{
         }
         $middleware = \array_merge($middlewares, $static ? Middleware::getStaticMiddleware($app) : Middleware::getMiddleware($app));
         if ($middleware) {
-        	$callback = array_reduce($middleware,function($carry, $item){
+            $callback = array_reduce($middleware,static function($carry, $item){
         		return function ($request) use ($carry, $item) {
                     return $item($request, $carry);
                 };

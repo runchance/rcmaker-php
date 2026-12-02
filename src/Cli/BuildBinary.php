@@ -13,6 +13,7 @@ require_once __DIR__ . '/EncryptionSources.php';
 require_once __DIR__ . '/LegacyFontAssets.php';
 require_once __DIR__ . '/BuildStaticAssets.php';
 require_once __DIR__ . '/BuildComponents.php';
+require_once __DIR__ . '/BuildConfiguration.php';
 require_once __DIR__ . '/DesktopPackage.php';
 require_once __DIR__ . '/MacosDesktopBundle.php';
 require_once __DIR__ . '/OutputBatch.php';
@@ -59,6 +60,7 @@ final class BuildBinary
         '/vendor/runchance/rcmaker-php/resources/project',
         '/config/desktop_build.php',
         '/config/static_assets_build.php',
+        '/config/build.conf',
     ];
 
     private const DEFAULT_EXCLUDE_DIRECTORY_NAMES = [
@@ -211,10 +213,11 @@ final class BuildBinary
                 throw new RuntimeException('Cannot create a private binary-build workspace.');
             }
             $workDir = $candidate;
-            $sfxArchive = ArtifactRepository::microArchive($version, $platform, $arch, $desktop !== null);
-            if ($desktop !== null && trim((string)($options['micro-sfx'] ?? '')) !== '') {
+            $origin = !$encrypt && $desktop === null && $version !== '8.5';
+            $sfxArchive = ArtifactRepository::microArchive($version, $platform, $arch, $desktop !== null, $origin);
+            if (trim((string)($options['micro-sfx'] ?? '')) !== '') {
                 $sfxPath = DesktopPackage::overrideMicro($rootPath, $arch, (string)$options['micro-sfx'], $platform);
-                self::emit($output, 'Use explicitly selected Desktop Micro SFX ...');
+                self::emit($output, 'Use explicitly selected Micro SFX ...');
             } else {
                 $sfxPath = $repository->ensure(
                     $sfxArchive,
@@ -224,6 +227,9 @@ final class BuildBinary
             }
             if ($desktop !== null && !DesktopPackage::verifyMicro($sfxPath, $workDir, $platform, $arch)) {
                 self::emit($output, 'Desktop extension verification will run when the executable starts on the target system.');
+            }
+            if ($encrypt && !DesktopPackage::verifyMicro($sfxPath, $workDir, $platform, $arch, true)) {
+                self::emit($output, 'PHP source encryption support will be checked when the executable starts on the target system.');
             }
 
             $stagingDir = $workDir . DIRECTORY_SEPARATOR . 'source';
@@ -261,7 +267,9 @@ final class BuildBinary
 
             if (isset($options['static-encryption']) && $options['static-encryption'] !== false) {
                 if (!is_array($options['static-encryption'])) { throw new RuntimeException('static-encryption must be a selection array or null.'); }
-                $staticProtection = BuildStaticAssets::prepare($rootPath, $stagingDir, $options['static-encryption'], $output);
+                $selection = $options['static-encryption'];
+                $selection['applications'] ??= BuildStaticAssets::configuredApplications($rootPath);
+                $staticProtection = BuildStaticAssets::prepare($rootPath, $stagingDir, $selection, $output);
             }
 
             if ($encrypt) {
@@ -292,6 +300,7 @@ final class BuildBinary
             $stub = "#!/usr/bin/env php\n"
                 . "<?php\n"
                 . "define('IN_PHAR', true);\n"
+                . ($encrypt ? "if (!extension_loaded('rcmakerbeast')) { fwrite(STDERR, 'PHP source encryption requires the RCMAKER runtime.' . PHP_EOL); exit(1); }\n" : '')
                 . ($preparedBundle === null ? '' : MacosDesktopBundle::bootstrap())
                 . "Phar::mapPhar('rcmaker');\n"
                 . "require 'phar://rcmaker/{$entryFile}';\n"
@@ -364,8 +373,27 @@ final class BuildBinary
                 catch (Throwable) {}
             }
         }
+        $configurationSaved = false;
+        try {
+            BuildConfiguration::save($rootPath, array_replace($options, [
+                'mode' => $mode,
+                'desktop-app' => $desktop['app'] ?? null,
+                'platform' => $platform,
+                'arch' => $arch,
+                'encrypt' => $encrypt,
+                'component-profile' => [
+                    'mode' => $componentPlan['mode'],
+                    'components' => $componentPlan['components'],
+                    'keep_cli_tools' => $componentPlan['keep_cli_tools'],
+                ],
+            ]));
+            $configurationSaved = true;
+        } catch (Throwable $error) {
+            self::emit($output, 'Binary built, but config/build.conf could not be saved: ' . $error->getMessage());
+        }
         // A callback failure after this commit point cannot roll back the successfully published program.
         self::emit($output, 'Binary saved to: ' . $binaryPath);
+        if ($configurationSaved) { self::emit($output, 'Build configuration saved to: config/build.conf'); }
         if ($bundlePath !== null) {
             self::emit($output, 'macOS Desktop application saved to: ' . $bundlePath);
         }
@@ -380,6 +408,7 @@ final class BuildBinary
             'php' => $version,
             'mode' => $mode,
             'encrypted' => $encrypt,
+            'configuration_saved' => $configurationSaved,
             'component_profile' => [
                 'mode' => $componentPlan['mode'],
                 'components' => $componentPlan['components'],
@@ -495,6 +524,8 @@ final class BuildBinary
         }
 
         $fileName = strtolower(basename($relativePath));
+        if (str_starts_with($lowerPath, '/config/') && str_starts_with($fileName, '.rcmaker-build-config-')
+            && str_ends_with($fileName, '.part')) { return true; }
         if (str_starts_with($lowerPath, '/config/') && str_starts_with($fileName, '.rc-config-')
             && (str_ends_with($fileName, '.lock') || str_ends_with($fileName, '.tmp'))) { return true; }
         if (str_starts_with($fileName, '.env.')) {

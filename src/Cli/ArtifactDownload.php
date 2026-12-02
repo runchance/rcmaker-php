@@ -35,6 +35,9 @@ final class ArtifactDownload
                     ? self::curl($url, $output, $maximum, $deadline)
                     : self::stream($url, $output, $maximum, $deadline);
                 if ($response['status'] >= 200 && $response['status'] < 300) { break; }
+                if ($response['status'] === 404) {
+                    throw new \RuntimeException('Artifact download failed (HTTP 404). Please upgrade to the latest rcmaker framework and retry.');
+                }
                 if (!in_array($response['status'], [301, 302, 303, 307, 308], true) || $hop >= self::MAX_REDIRECTS) {
                     throw new \RuntimeException('HTTPS download failed or redirect limit exceeded (HTTP ' . $response['status'] . ').');
                 }
@@ -144,7 +147,8 @@ final class ArtifactDownload
         try {
             if (!curl_setopt_array($curl, $options)) { throw new \RuntimeException('Cannot configure secure artifact download.'); }
             $success = curl_exec($curl); $error = curl_errno($curl);
-            if ($success !== true && !($discarded && $error === CURLE_WRITE_ERROR && $response['status'] >= 300 && $response['status'] < 400)) {
+            if ($success !== true && !($discarded && $error === CURLE_WRITE_ERROR
+                && (($response['status'] >= 300 && $response['status'] < 400) || $response['status'] === 404))) {
                 $detail = curl_error($curl) ?: curl_strerror($error);
                 $detail = preg_replace('~((?:[a-z][a-z0-9+.-]*://)|[\'\"])[^/\'\"]*@~i', '$1[redacted]@', $detail);
                 $detail = substr(preg_replace('/[\x00-\x1f\x7f]/', ' ', $detail), 0, 1024);

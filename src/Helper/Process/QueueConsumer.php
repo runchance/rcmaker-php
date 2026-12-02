@@ -88,7 +88,8 @@ class QueueConsumer
             // Consumers that need worker_id declare it explicitly, avoiding deprecated dynamic properties.
             if (property_exists($consumer, 'worker_id')) {
                 $property = new \ReflectionProperty($consumer, 'worker_id');
-                if (!$property->isPublic() || $property->isReadOnly() || $property->isStatic()) {
+                if (!$property->isPublic() || $property->isReadOnly() || $property->isStatic()
+                    || ($property->getModifiers() & (\ReflectionProperty::IS_PRIVATE_SET | \ReflectionProperty::IS_PROTECTED_SET)) !== 0) {
                     throw new \RuntimeException('Consumer worker_id must be a writable public property: ' . $class);
                 }
                 $consumer->worker_id = $this->_work->id;

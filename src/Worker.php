@@ -511,6 +511,10 @@ class Worker{
 					$config['daemonize'] = true;
 				}
 			}
+			if(PHP_OS_FAMILY === 'Linux' && getenv('RCMAKER_SYSTEMD') === '1'){
+				$config['daemonize'] = false;
+			}
+			self::$_config = $config;
 
 			if(!class_exists(\Swoole\Http\Server::class)){
 				exit("\033[31;40mno swoole class!\033[0m\n");

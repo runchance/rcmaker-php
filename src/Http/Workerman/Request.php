@@ -186,7 +186,10 @@ class Request extends \Workerman\Protocols\Http\Request
         $entry = $cacheable ? ($cache[$body] ?? null) : null;
         if ($entry !== null && $entry[0] === $json) { $this->data['post'] = $entry[1]; return; }
         if ($json) { $this->data['post'] = (array) json_decode($body, true); }
-        else { parse_str($body, $this->data['post']); }
+        else {
+            // PHP's native form parser preserves NUL values; parse_str rejects literal NULs on PHP 8.6.
+            parse_str(str_replace("\0", '%00', $body), $this->data['post']);
+        }
         if ($cacheable) {
             $cache[$body] = [$json, $this->data['post']];
             if (count($cache) > static::MAX_CACHE_SIZE) { unset($cache[array_key_first($cache)]); }

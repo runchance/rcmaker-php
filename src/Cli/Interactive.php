@@ -82,6 +82,18 @@ final class Interactive
     private static function buildBinary(): void
     {
         self::section('构建二进制可执行文件');
+        require_once __DIR__ . '/BuildConfiguration.php';
+        try {
+            $saved = BuildConfiguration::load(self::rootPath());
+        } catch (Throwable $error) {
+            self::warning('无法读取上次打包配置，将重新设置：' . $error->getMessage());
+            $saved = null;
+        }
+        if ($saved !== null && self::confirm('是否沿用上次打包配置（config/build.conf）', true)) {
+            $result = BuildBinary::execute(self::rootPath(), $saved, self::outputCallback());
+            self::success('构建完成：' . ($result['macos_app_path'] ?? $result['path']));
+            return;
+        }
         $mode = self::select('运行模式', [
             '1' => ['cli', 'CLI / 控制台（默认）'],
             '2' => ['desktop', 'Desktop / 原生 WebView 窗口'],
@@ -94,10 +106,7 @@ final class Interactive
                 ArtifactRepository::normalizeArch($arch)
             );
         }
-        $version = self::phpVersion();
-        $microSfx = $mode === 'desktop'
-            ? self::ask('Desktop Micro SFX 本地路径（留空则从官方产物仓库获取）', '')
-            : '';
+        $microSfx = self::ask('Micro SFX 本地路径（留空则从官方产物仓库获取）', '');
         $desktopApp = null;
         if ($mode === 'desktop') {
             $available = DesktopPackage::applications(self::rootPath());
@@ -131,7 +140,6 @@ final class Interactive
             'micro-sfx' => $microSfx,
             'platform' => $platform,
             'arch' => $arch,
-            'with-php' => $version,
             'exclude-files' => $exclude,
             'encrypt' => $encrypt,
             'static-encryption' => $staticEncryption,
@@ -142,14 +150,14 @@ final class Interactive
         self::summary([
             '运行模式' => $mode,
             'Desktop 页面' => $mode === 'desktop' ? $desktopApp : '不适用',
-            'Desktop Micro SFX' => $mode === 'desktop' ? ($microSfx !== '' ? $microSfx : '官方产物仓库') : '不适用',
+            'Micro SFX' => $microSfx !== '' ? $microSfx : '官方产物仓库',
             '操作系统' => $platform,
             '架构' => $arch,
-            'PHP 版本' => $version,
             '打包方式' => $components['mode'] === 'full' ? '完整打包' : '按需打包',
             '可选组件' => $components['components'] === [] ? '仅核心能力' : implode(', ', $components['components']),
             '保留源码 CLI 工具' => $components['keep_cli_tools'] ? '是（高级配置）' : '否，保留运行依赖',
             '选择保存' => 'config/build.php',
+            '成功后保存打包配置' => 'config/build.conf',
             '额外排除路径' => $exclude !== '' ? $exclude : '无',
             '源码加密' => $encrypt ? '是' : '否',
             '包内静态资源加密' => $staticEncryption === null ? '否' : implode(', ', $staticEncryption['selected']),
@@ -220,12 +228,7 @@ final class Interactive
     private static function buildStaticSelection(): ?array
     {
         require_once __DIR__ . '/BuildStaticAssets.php';
-        $config = \RC\Config::get('app') ?? [];
-        $worker = \RC\Config::get('worker') ?? [];
-        foreach (['enable_static_file', 'document_root'] as $key) {
-            if (!array_key_exists($key, $config) && array_key_exists($key, $worker)) { $config[$key] = $worker[$key]; }
-        }
-        $available = BuildStaticAssets::applications(self::rootPath(), $config);
+        $available = BuildStaticAssets::configuredApplications(self::rootPath());
         if ($available === []) { self::line('没有可打包的静态目录，跳过静态资源加密。'); return null; }
         if (!self::confirm('是否加密包内静态资源（不修改源码目录）', true)) { return null; }
         self::line('静态应用：');
@@ -262,11 +265,9 @@ final class Interactive
         $needsTarget = $downloadRuntime || $buildBin;
         $platform = 'auto';
         $arch = 'auto';
-        $version = ArtifactRepository::DEFAULT_PHP_VERSION;
         if ($needsTarget) {
             $platform = self::platform();
             $arch = self::arch();
-            $version = self::phpVersion();
         }
         $runtimeOutput = $downloadRuntime
             ? self::ask('独立 PHP 输出路径，留空则写在加密结果旁', '')
@@ -290,7 +291,6 @@ final class Interactive
             'output' => $output,
             'platform' => $platform,
             'arch' => $arch,
-            'with-php' => $version,
             'exclude-files' => $exclude,
             'force' => $force,
             'download-runtime' => $downloadRuntime,
@@ -310,7 +310,6 @@ final class Interactive
             $summary += [
                 '目标操作系统' => $platform,
                 '目标架构' => $arch,
-                '目标 PHP 版本' => $version,
             ];
         }
         $summary += [
@@ -394,12 +393,10 @@ final class Interactive
             '/^[a-z][a-z0-9_-]{0,19}$/',
             '服务名必须以小写字母开头，最长 20 个字符。'
         );
-        $mode = $operation === 'add'
-            ? self::select('启动方式', [
-                '1' => ['php', '使用 PHP 运行 index.php'],
-                '2' => ['bin', '使用 build/rcmaker.bin'],
-            ], '1')
-            : 'php';
+        $mode = self::select('启动方式', [
+            '1' => ['php', '使用 PHP 运行 index.php'],
+            '2' => ['bin', '使用 build/rcmaker.bin'],
+        ], '1');
         $user = self::askMatching(
             '服务运行用户',
             'root',
@@ -409,17 +406,23 @@ final class Interactive
         $phpBinary = $mode === 'php' && $operation === 'add'
             ? self::askRequired('PHP 可执行文件绝对路径', PHP_BINARY)
             : PHP_BINARY;
+        $engine = \RC\Config::get('app', 'cli_frame') ?? 'workerman';
+        if ($engine === 'swoole' && \RC\Config::get('swoole', 'coroutine')) { $engine = 'swoole-coroutine'; }
+        $now = $operation === 'add' && self::confirm('注册后立即启动服务', false);
         $options = [
             'operation' => $operation,
             'name' => $name,
             'mode' => $mode,
             'user' => $user,
             'php' => $phpBinary,
+            'engine' => $engine,
+            'now' => $now,
         ];
 
         self::summary([
             '操作' => $operation === 'add' ? '注册' : '移除',
             '服务名称' => $name,
+            '立即启动' => $now ? '是' : '否',
             '启动方式' => $mode === 'bin' ? '独立可执行程序' : 'PHP',
             '运行用户' => $user,
             'PHP 路径' => $mode === 'php' ? $phpBinary : '不使用',
@@ -539,12 +542,6 @@ final class Interactive
             '2' => ['x86_64', 'x86_64 / AMD64'],
             '3' => ['aarch64', 'AArch64 / ARM64'],
         ], '1');
-    }
-
-    private static function phpVersion(): string
-    {
-        self::line('PHP 版本：' . ArtifactRepository::DEFAULT_PHP_VERSION . '（当前框架版本要求）');
-        return ArtifactRepository::DEFAULT_PHP_VERSION;
     }
 
     private static function select(string $label, array $options, string $default): string

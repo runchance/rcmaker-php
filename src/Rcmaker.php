@@ -15,6 +15,9 @@
 		public static function start(){
 			static $requests;
 			static::prepareBinaryCli();
+			if(IS_CLI && !defined('IS_SCRIPT') && strtolower(trim((string)($GLOBALS['argv'][1] ?? ''))) === 'service'){
+				exit(\RC\Cli\SystemdCommand::run(array_slice($GLOBALS['argv'], 2)));
+			}
 			\rc_apply_memory_limit();
 			if(static::shouldStartInteractive()){
 				exit(\RC\Cli\Interactive::run());
