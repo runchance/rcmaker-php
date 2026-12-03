@@ -57,6 +57,7 @@ final class BuildConfiguration
         $defaults = [
             'mode' => 'cli',
             'desktop-app' => null,
+            'desktop-icon' => null,
             'micro-sfx' => '',
             'platform' => 'auto',
             'arch' => 'auto',
@@ -75,6 +76,7 @@ final class BuildConfiguration
         if (!in_array($options['mode'], ['cli', 'desktop'], true)
             || !is_bool($options['encrypt'])
             || ($options['desktop-app'] !== null && !is_string($options['desktop-app']))
+            || ($options['desktop-icon'] !== null && !is_string($options['desktop-icon']))
             || !is_array($options['component-profile'])) {
             throw new RuntimeException('Invalid build options in config/build.conf.');
         }

@@ -15,6 +15,7 @@ require_once __DIR__ . '/BuildStaticAssets.php';
 require_once __DIR__ . '/BuildComponents.php';
 require_once __DIR__ . '/BuildConfiguration.php';
 require_once __DIR__ . '/DesktopPackage.php';
+require_once __DIR__ . '/DesktopIcon.php';
 require_once __DIR__ . '/MacosDesktopBundle.php';
 require_once __DIR__ . '/MacosMicro.php';
 require_once __DIR__ . '/MacAppSigner.php';
@@ -58,6 +59,8 @@ final class BuildBinary
         '/vendor-bin',
         '/vendor/runchance/rcmaker-framework/data',
         '/config/desktop_build.php',
+        '/config/desktop_icon.png',
+        '/config/desktop_icon.icns',
         '/config/static_assets_build.php',
         '/config/build.conf',
     ];
@@ -163,6 +166,20 @@ final class BuildBinary
             throw new RuntimeException('Binary mode must be cli or desktop.');
         }
         $desktop = $mode === 'desktop' ? DesktopPackage::select($rootPath, $options['desktop-app'] ?? null) : null;
+        $desktopIcon = null;
+        $desktopIconBytes = null;
+        $desktopIconFile = null;
+        if ($desktop !== null && in_array($platform, ['linux', 'macos'], true)) {
+            $desktopIcon = $options['desktop-icon'] ?? \RC\Config::get('desktop', 'icon') ?? '';
+            if (!is_string($desktopIcon)) {
+                throw new RuntimeException('desktop-icon must be an image path or null.');
+            }
+            $iconSource = DesktopIcon::resolve($desktopIcon, $rootPath);
+            $desktopIconBytes = $platform === 'macos'
+                ? DesktopIcon::toIcns($iconSource)
+                : DesktopIcon::toPng($iconSource);
+            $desktopIconFile = $platform === 'macos' ? 'config/desktop_icon.icns' : 'config/desktop_icon.png';
+        }
         $encrypt = (bool)($options['encrypt'] ?? false);
         $componentProfile = $options['component-profile'] ?? null;
         if ($componentProfile !== null && !is_array($componentProfile)) {
@@ -197,6 +214,7 @@ final class BuildBinary
         $phar = $stream = null;
         $failure = null;
         $staticProtection = null;
+        $stagedIcon = null;
         try {
             $preparedBinary = $binaryPath;
             $preparedBundle = $preparedZip = null;
@@ -258,6 +276,14 @@ final class BuildBinary
                     throw new RuntimeException('Desktop index page was excluded from the build: ' . $desktop['index']);
                 }
                 $desktopSettings = ['mode' => 'desktop', 'app' => $desktop['app'], 'url' => $desktop['url']];
+                if ($desktopIconFile !== null) {
+                    $stagedIcon = $stagingDir . '/' . $desktopIconFile;
+                    if (file_put_contents($stagedIcon, $desktopIconBytes) !== strlen($desktopIconBytes)) {
+                        throw new RuntimeException('Cannot stage the Desktop application icon.');
+                    }
+                    $desktopSettings['icon'] = $desktopIconFile;
+                    $desktopSettings['icon_sha256'] = hash('sha256', $desktopIconBytes);
+                }
                 $source = "<?php\n\nreturn " . var_export($desktopSettings, true) . ";\n";
                 if (file_put_contents($stagingDir . '/config/desktop_build.php', $source) !== strlen($source)) {
                     throw new RuntimeException('Cannot stage Desktop package settings.');
@@ -350,22 +376,23 @@ final class BuildBinary
                 throw new RuntimeException('Cannot finish binary output or set its permissions.');
             }
 
-            // Cleanup can still fail on Windows open handles. Do it before the single publication point.
-            self::cleanupBuild($pharPath, $workDir, null);
-            $pharPath = $workDir = null;
-            Filesystem::publishFile($temporaryBinary, $preparedBinary);
-            $temporaryBinary = null;
             if ($publication !== null) {
                 $title = (string) (\RC\Config::get('desktop', 'title') ?? 'rcmaker Desktop');
-                MacosDesktopBundle::write($preparedBundle, $preparedBinary, $rootPath, $title);
+                MacosDesktopBundle::write($preparedBundle, $temporaryBinary, $rootPath, $title, $stagedIcon);
                 self::emit($output, 'Sign and verify the complete macOS application bundle ...');
                 MacAppSigner::sign($preparedBundle, [MacosMicro::class, 'resign']);
                 MacAppSigner::verify($preparedBundle);
                 if ($preparedZip !== null) {
                     MacosDesktopBundle::archive($preparedBundle, $preparedZip);
                 }
-                $publication->commit();
             }
+
+            // Keep staged resources until the bundle is sealed, then clean up before publication.
+            self::cleanupBuild($pharPath, $workDir, null);
+            $pharPath = $workDir = null;
+            Filesystem::publishFile($temporaryBinary, $preparedBinary);
+            $temporaryBinary = null;
+            $publication?->commit();
         } catch (Throwable $error) {
             $failure = $error;
             throw $error;
@@ -396,6 +423,7 @@ final class BuildBinary
             BuildConfiguration::save($rootPath, array_replace($options, [
                 'mode' => $mode,
                 'desktop-app' => $desktop['app'] ?? null,
+                'desktop-icon' => $desktopIcon,
                 'platform' => $platform,
                 'arch' => $arch,
                 'encrypt' => $encrypt,

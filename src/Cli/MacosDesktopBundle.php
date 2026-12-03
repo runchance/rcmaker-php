@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace RC\Cli;
 
+require_once __DIR__ . '/DesktopIcon.php';
+
 use RC\Config;
 use RuntimeException;
 use ZipArchive;
@@ -47,7 +49,7 @@ final class MacosDesktopBundle
         return is_string($data) && str_contains($data, self::MARKER);
     }
 
-    public static function write(string $path, string $binary, string $projectPath, string $title): void
+    public static function write(string $path, string $binary, string $projectPath, string $title, ?string $icon = null): void
     {
         $contents = $path . '/Contents';
         Filesystem::mkdir($contents . '/MacOS');
@@ -81,99 +83,18 @@ final class MacosDesktopBundle
         if (file_put_contents($contents . '/Info.plist', $plist) !== strlen($plist)) {
             throw new RuntimeException('Cannot write the macOS Desktop Info.plist.');
         }
-        self::writeIcon($contents, $projectPath);
+        self::writeIcon($contents, $projectPath, $icon);
     }
 
-    /** Install the configured desktop icon before the bundle resources are sealed. */
-    private static function writeIcon(string $contents, string $projectPath): void
+    /** Install the selected desktop icon before the bundle resources are sealed. */
+    private static function writeIcon(string $contents, string $projectPath, ?string $explicitIcon): void
     {
-        $icon = Config::get('desktop', 'icon');
-        if ($icon === null || $icon === '') {
-            return;
+        $configured = $explicitIcon ?? Config::get('desktop', 'icon');
+        if ($configured !== null && !is_string($configured)) {
+            throw new RuntimeException('desktop.icon must be a path to a PNG, ICNS or ICO image.');
         }
-        if (!is_string($icon)) {
-            throw new RuntimeException('desktop.icon must be a path to a PNG or ICNS image.');
-        }
-        $source = Filesystem::isAbsolute($icon)
-            ? $icon
-            : $projectPath . '/' . ltrim($icon, '/\\');
-        if (is_link($source) || !is_file($source)) {
-            throw new RuntimeException('macOS desktop icon must be an existing regular file: ' . $source);
-        }
-        $bytes = @file_get_contents($source);
-        if (!is_string($bytes) || strlen($bytes) < 16 || strlen($bytes) > 33554432) {
-            throw new RuntimeException('Cannot read macOS desktop icon (maximum 32 MiB): ' . $source);
-        }
-        $extension = strtolower(pathinfo($source, PATHINFO_EXTENSION));
-        if ($extension === 'icns') {
-            if (substr($bytes, 0, 4) !== 'icns' || unpack('N', substr($bytes, 4, 4))[1] !== strlen($bytes)) {
-                throw new RuntimeException('Invalid ICNS desktop icon header: ' . $source);
-            }
-            $cursor = 8;
-            while ($cursor < strlen($bytes)) {
-                if ($cursor + 8 > strlen($bytes)) {
-                    throw new RuntimeException('Truncated ICNS element: ' . $source);
-                }
-                $length = unpack('N', substr($bytes, $cursor + 4, 4))[1];
-                if ($length < 8 || $length > strlen($bytes) - $cursor) {
-                    throw new RuntimeException('Invalid ICNS element size: ' . $source);
-                }
-                $cursor += $length;
-            }
-        } elseif ($extension === 'png') {
-            if (substr($bytes, 0, 8) !== "\x89PNG\r\n\x1a\n"
-                || substr($bytes, 12, 4) !== 'IHDR') {
-                throw new RuntimeException('Invalid PNG desktop icon: ' . $source);
-            }
-            $position = 8;
-            $hasPixels = false;
-            $hasEnd = false;
-            while ($position < strlen($bytes)) {
-                if ($position + 12 > strlen($bytes)) {
-                    throw new RuntimeException('Truncated PNG icon chunk: ' . $source);
-                }
-                $size = unpack('N', substr($bytes, $position, 4))[1];
-                if ($size > strlen($bytes) - $position - 12) {
-                    throw new RuntimeException('PNG icon chunk exceeds file boundary: ' . $source);
-                }
-                $type = substr($bytes, $position + 4, 4);
-                $data = substr($bytes, $position + 8, $size);
-                $crc = substr($bytes, $position + 8 + $size, 4);
-                if (!hash_equals($crc, pack('N', crc32($type . $data)))) {
-                    throw new RuntimeException('PNG icon chunk CRC mismatch: ' . $source);
-                }
-                if ($position === 8 && ($type !== 'IHDR' || $size !== 13)) {
-                    throw new RuntimeException('Invalid PNG icon IHDR chunk: ' . $source);
-                }
-                if ($type === 'IDAT') {
-                    $hasPixels = true;
-                }
-                $position += 12 + $size;
-                if ($type === 'IEND') {
-                    if ($size !== 0 || $position !== strlen($bytes)) {
-                        throw new RuntimeException('Invalid PNG icon end chunk: ' . $source);
-                    }
-                    $hasEnd = true;
-                    break;
-                }
-            }
-            if (!$hasPixels || !$hasEnd) {
-                throw new RuntimeException('PNG icon requires IDAT pixels and IEND: ' . $source);
-            }
-            $dimensions = unpack('Nwidth/Nheight', substr($bytes, 16, 8));
-            $width = $dimensions['width'];
-            if ($width !== $dimensions['height'] || !in_array($width, [16, 32, 64, 128, 256, 512, 1024], true)) {
-                throw new RuntimeException('PNG desktop icon must be square, 16/32/64/128/256/512/1024 pixels: ' . $source);
-            }
-            $type = match ($width) {
-                16 => 'icp4', 32 => 'icp5', 64 => 'icp6',
-                128 => 'ic07', 256 => 'ic08', 512 => 'ic09', 1024 => 'ic10',
-            };
-            $chunk = $type . pack('N', 8 + strlen($bytes)) . $bytes;
-            $bytes = 'icns' . pack('N', 8 + strlen($chunk)) . $chunk;
-        } else {
-            throw new RuntimeException('macOS desktop icon must have .icns or .png extension: ' . $source);
-        }
+        $source = DesktopIcon::resolve($configured, $projectPath);
+        $bytes = DesktopIcon::toIcns($source);
         $resources = $contents . '/Resources';
         Filesystem::mkdir($resources);
         $target = $resources . '/rcmaker.icns';

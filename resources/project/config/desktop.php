@@ -13,5 +13,5 @@ return [
     'tray' => false,
     'close_action' => 'exit',
     'show_on_ready' => true, // Windows: keep the window hidden until the first page finishes loading
-    'icon' => null,
+    'icon' => null, // Linux/macOS: overridden by the build's icon choice; null uses the bundled mascot
 ];

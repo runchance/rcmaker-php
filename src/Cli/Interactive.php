@@ -108,6 +108,7 @@ final class Interactive
         }
         $microSfx = self::ask('Micro SFX 本地路径（留空则从官方产物仓库获取）', '');
         $desktopApp = null;
+        $desktopIcon = null;
         if ($mode === 'desktop') {
             $available = DesktopPackage::applications(self::rootPath());
             if ($available === []) { throw new RuntimeException('Desktop 需要至少一个可用的静态应用。'); }
@@ -128,6 +129,11 @@ final class Interactive
             }
             $default = (string)(array_search($preferred, $names, true) + 1);
             $desktopApp = self::select('Desktop 静态应用', $choices, $default);
+            $targetPlatform = ArtifactRepository::normalizePlatform($platform);
+            if (in_array($targetPlatform, ['linux', 'macos'], true)) {
+                $formats = $targetPlatform === 'macos' ? 'PNG / ICNS / 含 PNG 的 ICO' : 'PNG / 含 PNG 的 ICO';
+                $desktopIcon = self::ask('Desktop 图标路径（' . $formats . '，留空使用默认吉祥物）', '');
+            }
         }
         $components = self::buildComponentSelection();
         $exclude = self::ask('额外排除文件或目录，多个路径用逗号分隔', '');
@@ -137,6 +143,7 @@ final class Interactive
         $options = [
             'mode' => $mode,
             'desktop-app' => $desktopApp,
+            'desktop-icon' => $desktopIcon,
             'micro-sfx' => $microSfx,
             'platform' => $platform,
             'arch' => $arch,
@@ -150,6 +157,7 @@ final class Interactive
         self::summary([
             '运行模式' => $mode,
             'Desktop 页面' => $mode === 'desktop' ? $desktopApp : '不适用',
+            ...($desktopIcon === null ? [] : ['Desktop 图标' => $desktopIcon === '' ? '默认吉祥物' : $desktopIcon]),
             'Micro SFX' => $microSfx !== '' ? $microSfx : '官方产物仓库',
             '操作系统' => $platform,
             '架构' => $arch,
