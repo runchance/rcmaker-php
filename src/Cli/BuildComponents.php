@@ -26,7 +26,24 @@ final class BuildComponents
 
     // RC adapters use these small shared utilities beyond the upstream Composer dependency graph.
     private const CORE_LIBRARIES = ['think-helper', 'think-container', 'psr-container', 'psr-simple-cache', 'symfony-polyfill-mbstring'];
-    private const RUNTIME_CLI_FILES = ['banner.php', 'filesystem.php', 'windowsruntime.php', 'windowssupervisor.php', 'windowslistener.php', 'desktopruntime.php', 'interactive.php', 'systemdcommand.php', 'systemdservice.php', 'processrunner.php'];
+    // Closed runtime allowlist. Builder, signer, downloader and developer CLI
+    // files stay out of every binary, including full/keep_cli_tools builds.
+    private const RUNTIME_CLI_FILES = [
+        'banner.php', 'filesystem.php', 'windowsruntime.php',
+        'windowssupervisor.php', 'windowslistener.php', 'desktopruntime.php',
+        'interactive.php', 'systemdcommand.php', 'systemdservice.php',
+        'processrunner.php',
+    ];
+    private const BUILD_ONLY_PACKAGE_PATHS = [
+        'agent', 'bin', 'build', 'coverage', 'data', 'official', 'scripts',
+        'test', 'tests', 'tools', 'reference', 'references', 'fixture', 'fixtures',
+        'resources/project', 'resources/reference', 'resources/references',
+        'resources/fixture', 'resources/fixtures',
+    ];
+    private const THIRD_PARTY_NON_RUNTIME_DIRECTORIES = [
+        'test', 'tests', 'fixture', 'fixtures', 'reference', 'references',
+        'benchmark', 'benchmarks', 'example', 'examples', 'doc', 'docs',
+    ];
 
     // Reviewed metadata for curated source-only bundles which intentionally omit upstream composer.json.
     private const CURATED_LIBRARIES = [
@@ -148,18 +165,34 @@ final class BuildComponents
         return $plan;
     }
 
-    /** Filter only this framework's bundled libraries/assets, never unrelated Composer dependencies. */
+    /** Filter only this identified framework package, including full-mode builds. */
     public static function excludes(array $plan, string $relative): bool
     {
         if ($plan['framework'] === null) { return false; }
         $relative = strtolower(ltrim(Filesystem::normalizeRelative($relative), '/'));
         if (in_array($relative, $plan['entry_points'], true)) { return true; }
-        $prefix = strtolower($plan['framework']) . '/src/';
-        if (!str_starts_with($relative, $prefix)) { return false; }
-        $path = substr($relative, strlen($prefix));
+        $package = strtolower($plan['framework']);
+        if ($package !== '') {
+            $prefix = $package . '/';
+            if (!str_starts_with($relative, $prefix)) { return false; }
+            $relative = substr($relative, strlen($prefix));
+        }
+        foreach (self::BUILD_ONLY_PACKAGE_PATHS as $directory) {
+            if (self::under($relative, $directory)) { return true; }
+        }
+        if (!str_starts_with($relative, 'src/')) { return false; }
+        $path = substr($relative, 4);
         if (str_starts_with($path, 'project/') && $path !== 'project/platform.php') { return true; }
-        if (!$plan['keep_cli_tools'] && str_starts_with($path, 'cli/')
+        if (str_starts_with($path, 'cli/')
             && !in_array(substr($path, 4), self::RUNTIME_CLI_FILES, true)) { return true; }
+        if (str_starts_with($path, 'thirdparty/')) {
+            $segments = explode('/', $path);
+            foreach (array_slice($segments, 2, -1) as $directory) {
+                if (in_array($directory, self::THIRD_PARTY_NON_RUNTIME_DIRECTORIES, true)) {
+                    return true;
+                }
+            }
+        }
         if ($plan['mode'] === 'full') { return false; }
         foreach ($plan['excluded_libraries'] as $library) {
             if (self::under($path, 'thirdparty/' . strtolower($library))) { return true; }
@@ -171,35 +204,56 @@ final class BuildComponents
     public static function prepare(string $stage, array $plan): int
     {
         if ($plan['framework'] === null) { return 0; }
-        $base = rtrim($stage, '/\\') . '/' . $plan['framework'] . '/src';
-        if (!$plan['keep_cli_tools']) {
-            $interactive = $base . '/Cli/Interactive.php';
-            if (is_file($interactive)) {
-                $source = <<<'PHP'
+        $base = rtrim($stage, '/\\') . '/'
+            . ($plan['framework'] === '' ? '' : $plan['framework'] . '/') . 'src';
+        $interactive = $base . '/Cli/Interactive.php';
+        if (is_file($interactive)) {
+            $source = <<<'PHP'
 <?php
 
 declare(strict_types=1);
 
 namespace RC\Cli;
 
-/** Source-only tool signal retained for optimized Composer maps. */
-final class InteractiveInputClosed extends \RuntimeException {}
-
-/** Packaged executables retain the existing explicit refusal of source-only interactive tools. */
+/** Only runtime commands are exposed inside a packaged executable. */
 final class Interactive
 {
-    /** Report the same source-only boundary without shipping build/download/installation engines. */
     public static function run(): int
     {
-        fwrite(STDERR, "Interactive tools require a source project and cannot run inside a packaged executable.\n");
-        return 1;
+        if (PHP_OS_FAMILY !== 'Linux') {
+            fwrite(STDOUT, "Use start, restart, stop or status to control this executable.\n");
+            return 0;
+        }
+        while (true) {
+            fwrite(STDOUT, "RCMAKER runtime menu\n1. systemd command help\n2. systemd service status\n0. Exit\nChoice: ");
+            $choice = fgets(STDIN);
+            if ($choice === false || trim($choice) === '0') {
+                return 0;
+            }
+            if (trim($choice) === '1') {
+                SystemdCommand::run(['--help']);
+                continue;
+            }
+            if (trim($choice) === '2') {
+                fwrite(STDOUT, "Service name [rcmaker]: ");
+                $name = fgets(STDIN);
+                if ($name === false) { return 0; }
+                $name = trim($name) ?: 'rcmaker';
+                if (!preg_match('/\A[a-z][a-z0-9_-]{0,19}\z/D', $name)) {
+                    fwrite(STDERR, "Invalid service name.\n");
+                    continue;
+                }
+                SystemdCommand::run(['status', '--name=' . $name]);
+                continue;
+            }
+            fwrite(STDERR, "Unknown choice.\n");
+        }
     }
 }
 
 PHP;
-                if (file_put_contents(Filesystem::fileTarget($interactive), $source, LOCK_EX) !== strlen($source)) {
-                    throw new RuntimeException('Cannot prepare packaged interactive boundary.');
-                }
+            if (file_put_contents(Filesystem::fileTarget($interactive), $source, LOCK_EX) !== strlen($source)) {
+                throw new RuntimeException('Cannot prepare packaged runtime menu.');
             }
         }
         if ($plan['mode'] === 'full') { return 0; }
@@ -256,6 +310,19 @@ PHP;
     {
         $path = rtrim($root, '/\\') . '/composer.json';
         $manifest = is_file($path) ? json_decode((string) file_get_contents($path), true) : [];
+        if (is_file($root . '/src/Runtime.php')
+            && is_file($root . '/src/Rcmaker.php')
+            && is_file($root . '/src/Cli/BuildComponents.php')
+            && is_file($root . '/src/Project/Platform.php')) {
+            // A source-tree installation can be embedded in an application
+            // with its own Composer name. Identify the RCMAKER runtime itself
+            // before treating the root src/ tree as framework-owned.
+            $runtime = file_get_contents($root . '/src/Runtime.php', false, null, 0, 4096);
+            if (is_string($runtime)
+                && str_contains($runtime, '\RC\Project\Platform::check()')) {
+                return '';
+            }
+        }
         $vendor = $manifest['config']['vendor-dir'] ?? 'vendor';
         if (!is_string($vendor) || str_contains($vendor, '://')) { return null; }
         $vendor = Filesystem::normalizedAbsolute($vendor, $root);

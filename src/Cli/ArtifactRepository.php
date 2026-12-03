@@ -82,9 +82,10 @@ final class ArtifactRepository
         $arch = match ($arch) {
             'amd64', 'x64', 'x86-64' => 'x86_64',
             'arm64' => 'aarch64',
+            'universal2' => 'universal',
             default => $arch,
         };
-        if (!in_array($arch, ['x86_64', 'aarch64'], true)) {
+        if (!in_array($arch, ['x86_64', 'aarch64', 'universal'], true)) {
             throw new InvalidArgumentException('Unsupported architecture: ' . $arch);
         }
         return $arch;
@@ -92,8 +93,11 @@ final class ArtifactRepository
 
     public static function assertTarget(string $platform, string $arch): void
     {
-        if (!in_array($platform, ['linux', 'macos', 'windows'], true) || !in_array($arch, ['x86_64', 'aarch64'], true)) {
+        if (!in_array($platform, ['linux', 'macos', 'windows'], true) || !in_array($arch, ['x86_64', 'aarch64', 'universal'], true)) {
             throw new InvalidArgumentException('Unsupported artifact platform or architecture.');
+        }
+        if ($arch === 'universal' && $platform !== 'macos') {
+            throw new InvalidArgumentException('Universal binaries are supported for macOS only.');
         }
         if ($platform === 'windows' && $arch !== 'x86_64') {
             throw new InvalidArgumentException('Windows artifacts currently support x86_64 only.');
@@ -270,6 +274,9 @@ final class ArtifactRepository
     {
         $version = self::normalizePhpVersion($version); $platform = self::normalizePlatform($platform); $arch = self::normalizeArch($arch);
         self::assertTarget($platform, $arch);
+        if ($arch === 'universal') {
+            throw new InvalidArgumentException('Universal macOS builds use the x86_64 and aarch64 runtime archives.');
+        }
         return [$version, $platform, $arch];
     }
 

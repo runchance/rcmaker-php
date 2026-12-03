@@ -128,19 +128,14 @@ final class DesktopPackage
     /** Probe the required desktop or source-encryption capability in a matching host runtime. */
     public static function verifyMicro(string $sfx, string $workDir, string $platform, string $arch, bool $sourceEncryption = false): bool
     {
-        if ($platform !== ArtifactRepository::currentPlatform() || $arch !== ArtifactRepository::normalizeArch('auto')
+        $matchesHost = $arch === ArtifactRepository::normalizeArch('auto') || ($platform === 'macos' && $arch === 'universal');
+        if ($platform !== ArtifactRepository::currentPlatform() || !$matchesHost
             || !function_exists('proc_open') || !defined('STDIN')) {
             return false;
         }
 
         $probe = $workDir . ($sourceEncryption ? '/encryption-probe' : '/desktop-probe') . ($platform === 'windows' ? '.exe' : '');
-        $stream = fopen($probe, 'xb');
-        if (!is_resource($stream)) {
-            throw new RuntimeException('Cannot create the Desktop Micro capability probe.');
-        }
-        try {
-            Filesystem::copyFileToStream($sfx, $stream);
-            Filesystem::writeToStream($stream, <<<'PHP'
+        $payload = <<<'PHP'
 <?php
 if (($argv[1] ?? '') === 'php-encryption') {
     exit(extension_loaded('rcmakerbeast') ? 70 : 73);
@@ -153,9 +148,24 @@ if (($argv[1] ?? '') === 'show_on_ready' &&
     exit(72);
 }
 exit(70);
-PHP);
-        } finally {
-            fclose($stream);
+PHP;
+        if ($platform === 'macos') {
+            require_once __DIR__ . '/MacosMicro.php';
+            $payloadPath = $probe . '.php';
+            if (file_put_contents($payloadPath, $payload) !== strlen($payload)) {
+                throw new RuntimeException('Cannot prepare the macOS Micro capability probe payload.');
+            }
+            try { MacosMicro::combine($sfx, $payloadPath, $probe); }
+            finally { Filesystem::removeFile($payloadPath); }
+        } else {
+            $stream = fopen($probe, 'xb');
+            if (!is_resource($stream)) {
+                throw new RuntimeException('Cannot create the Desktop Micro capability probe.');
+            }
+            try {
+                Filesystem::copyFileToStream($sfx, $stream);
+                Filesystem::writeToStream($stream, $payload);
+            } finally { fclose($stream); }
         }
         if ($platform !== 'windows' && !chmod($probe, 0700)) {
             throw new RuntimeException('Cannot set Desktop Micro capability probe permissions.');
@@ -169,7 +179,10 @@ PHP);
         }
         try {
             $result = @ProcessRunner::run($command, $workDir, true, 10);
-        } catch (RuntimeException) {
+        } catch (RuntimeException $error) {
+            if ($platform === 'macos') {
+                throw new RuntimeException('Cannot execute the signed macOS Micro capability probe.', 0, $error);
+            }
             return false;
         }
         return match ($result) {
@@ -177,7 +190,9 @@ PHP);
             71 => throw new RuntimeException('Desktop is not supported by the selected Micro SFX: the rcdesktop extension is missing.'),
             72 => throw new RuntimeException('Desktop requires a target Micro SFX with rcdesktop show_on_ready support.'),
             73 => throw new RuntimeException('PHP source encryption requires an RCMAKER Micro runtime with the rcmakerbeast extension. Check the selected runtime package.'),
-            default => false,
+            default => $platform === 'macos'
+                ? throw new RuntimeException('The signed macOS Micro capability probe failed with exit code ' . $result . '.')
+                : false,
         };
     }
 

@@ -16,6 +16,8 @@ require_once __DIR__ . '/BuildComponents.php';
 require_once __DIR__ . '/BuildConfiguration.php';
 require_once __DIR__ . '/DesktopPackage.php';
 require_once __DIR__ . '/MacosDesktopBundle.php';
+require_once __DIR__ . '/MacosMicro.php';
+require_once __DIR__ . '/MacAppSigner.php';
 require_once __DIR__ . '/OutputBatch.php';
 
 final class BuildBinary
@@ -55,9 +57,6 @@ final class BuildBinary
         '/tools',
         '/vendor-bin',
         '/vendor/runchance/rcmaker-framework/data',
-        '/vendor/runchance/rcmaker-php/data',
-        '/vendor/runchance/rcmaker-php/official',
-        '/vendor/runchance/rcmaker-php/resources/project',
         '/config/desktop_build.php',
         '/config/static_assets_build.php',
         '/config/build.conf',
@@ -214,22 +213,27 @@ final class BuildBinary
             }
             $workDir = $candidate;
             $origin = !$encrypt && $desktop === null && $version !== '8.5';
-            $sfxArchive = ArtifactRepository::microArchive($version, $platform, $arch, $desktop !== null, $origin);
+            $sfxPaths = [];
             if (trim((string)($options['micro-sfx'] ?? '')) !== '') {
-                $sfxPath = DesktopPackage::overrideMicro($rootPath, $arch, (string)$options['micro-sfx'], $platform);
+                $sfxPaths[$arch] = DesktopPackage::overrideMicro($rootPath, $arch, (string)$options['micro-sfx'], $platform);
                 self::emit($output, 'Use explicitly selected Micro SFX ...');
             } else {
-                $sfxPath = $repository->ensure(
-                    $sfxArchive,
-                    'micro.sfx',
-                    self::artifactTarget($buildDir, $workDir, substr($sfxArchive, 0, -4) . '.sfx')
-                );
+                foreach ($arch === 'universal' ? ['x86_64', 'aarch64'] : [$arch] as $targetArch) {
+                    $sfxArchive = ArtifactRepository::microArchive($version, $platform, $targetArch, $desktop !== null, $origin);
+                    $sfxPaths[$targetArch] = $repository->ensure(
+                        $sfxArchive,
+                        'micro.sfx',
+                        self::artifactTarget($buildDir, $workDir, substr($sfxArchive, 0, -4) . '.sfx')
+                    );
+                }
             }
-            if ($desktop !== null && !DesktopPackage::verifyMicro($sfxPath, $workDir, $platform, $arch)) {
-                self::emit($output, 'Desktop extension verification will run when the executable starts on the target system.');
-            }
-            if ($encrypt && !DesktopPackage::verifyMicro($sfxPath, $workDir, $platform, $arch, true)) {
-                self::emit($output, 'PHP source encryption support will be checked when the executable starts on the target system.');
+            foreach ($sfxPaths as $targetArch => $sfxPath) {
+                if ($desktop !== null && !DesktopPackage::verifyMicro($sfxPath, $workDir, $platform, $targetArch)) {
+                    self::emit($output, 'Desktop extension verification will run when the executable starts on the target system.');
+                }
+                if ($encrypt && !DesktopPackage::verifyMicro($sfxPath, $workDir, $platform, $targetArch, true)) {
+                    self::emit($output, 'PHP source encryption support will be checked when the executable starts on the target system.');
+                }
             }
 
             $stagingDir = $workDir . DIRECTORY_SEPARATOR . 'source';
@@ -310,27 +314,38 @@ final class BuildBinary
             $phar = null;
 
             self::emit($output, 'Combine Micro SFX and Phar payload ...');
-            clearstatcache(true, $sfxPath);
-            clearstatcache(true, $pharPath);
-            $sfxBytes = filesize($sfxPath);
-            $expectedBytes = $sfxBytes + filesize($pharPath)
-                + ($customIni === '' ? 0 : 8 + strlen($customIni));
             [$temporaryBinary, $stream] = Filesystem::temporaryFile($preparedBinary, 'rcmaker-binary');
-            Filesystem::copyFileToStream($sfxPath, $stream);
-            if ($desktop !== null && $platform === 'windows') {
-                DesktopPackage::windowsGuiSubsystem($stream, $sfxBytes);
-            }
-            if ($customIni !== '') {
-                Filesystem::writeToStream(
-                    $stream,
-                    "\xfd\xf6\x69\xe6" . pack('N', strlen($customIni)) . $customIni
+            if ($platform === 'macos') {
+                $closed = fclose($stream); $stream = null;
+                if (!$closed) { throw new RuntimeException('Cannot prepare the macOS binary output.'); }
+                self::emit($output, 'Apply and verify macOS ad-hoc signatures ...');
+                MacosMicro::combine(
+                    count($sfxPaths) === 1 ? reset($sfxPaths) : $sfxPaths,
+                    $pharPath,
+                    $temporaryBinary,
+                    $customIni,
+                    ['identifier' => $binaryName]
                 );
+            } else {
+                $sfxPath = reset($sfxPaths);
+                clearstatcache(true, $sfxPath);
+                clearstatcache(true, $pharPath);
+                $sfxBytes = filesize($sfxPath);
+                $expectedBytes = $sfxBytes + filesize($pharPath)
+                    + ($customIni === '' ? 0 : 8 + strlen($customIni));
+                Filesystem::copyFileToStream($sfxPath, $stream);
+                if ($desktop !== null && $platform === 'windows') {
+                    DesktopPackage::windowsGuiSubsystem($stream, $sfxBytes);
+                }
+                if ($customIni !== '') {
+                    Filesystem::writeToStream($stream, "\xfd\xf6\x69\xe6" . pack('N', strlen($customIni)) . $customIni);
+                }
+                Filesystem::copyFileToStream($pharPath, $stream);
+                if (!fflush($stream) || (fstat($stream)['size'] ?? null) !== $expectedBytes) {
+                    throw new RuntimeException('Binary output was not written completely.');
+                }
+                $closed = fclose($stream); $stream = null;
             }
-            Filesystem::copyFileToStream($pharPath, $stream);
-            if (!fflush($stream) || (fstat($stream)['size'] ?? null) !== $expectedBytes) {
-                throw new RuntimeException('Binary output was not written completely.');
-            }
-            $closed = fclose($stream); $stream = null;
             if (!$closed || !@chmod($temporaryBinary, $platform === 'windows' ? 0644 : 0755)) {
                 throw new RuntimeException('Cannot finish binary output or set its permissions.');
             }
@@ -343,6 +358,9 @@ final class BuildBinary
             if ($publication !== null) {
                 $title = (string) (\RC\Config::get('desktop', 'title') ?? 'rcmaker Desktop');
                 MacosDesktopBundle::write($preparedBundle, $preparedBinary, $rootPath, $title);
+                self::emit($output, 'Sign and verify the complete macOS application bundle ...');
+                MacAppSigner::sign($preparedBundle, [MacosMicro::class, 'resign']);
+                MacAppSigner::verify($preparedBundle);
                 if ($preparedZip !== null) {
                     MacosDesktopBundle::archive($preparedBundle, $preparedZip);
                 }
@@ -418,6 +436,7 @@ final class BuildBinary
                 'disabled_entries' => $componentStubs,
             ],
         ] + ($desktop === null ? [] : ['desktop_app' => $desktop['app'], 'desktop_url' => $desktop['url']])
+          + ($platform === 'macos' ? ['macos_ad_hoc_signed' => true] : [])
           + ($bundlePath === null ? [] : ['macos_app_path' => $bundlePath])
           + ($bundleZipPath === null ? [] : ['macos_app_zip' => $bundleZipPath])
           + ($staticProtection === null ? [] : ['static_encryption' => $staticProtection]);
@@ -501,17 +520,9 @@ final class BuildBinary
         if (self::containsExcludedDirectory($relativePath)) {
             return true;
         }
-        // Also cover projects using a relative custom vendor-dir instead of vendor/.
-        $packageMarker = '/runchance/rcmaker-php/';
-        $packageOffset = strpos($lowerPath, $packageMarker);
-        if ($packageOffset !== false) {
-            $packagePath = substr($lowerPath, $packageOffset + strlen($packageMarker));
-            foreach (['data', 'official', 'agent', 'bin', 'resources/project'] as $directory) {
-                if ($packagePath === $directory || str_starts_with($packagePath, $directory . '/')) {
-                    return true;
-                }
-            }
-        }
+        // RCMAKER package-only exclusions are resolved by BuildComponents
+        // using the project's actual Composer vendor-dir. Matching a package
+        // name anywhere in a business path can remove unrelated application data.
         foreach (self::DEFAULT_EXCLUDE_PREFIXES as $prefix) {
             if ($lowerPath === $prefix || str_starts_with($lowerPath, $prefix . '/')) {
                 return true;

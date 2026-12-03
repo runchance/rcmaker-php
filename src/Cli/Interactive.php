@@ -99,7 +99,7 @@ final class Interactive
             '2' => ['desktop', 'Desktop / 原生 WebView 窗口'],
         ], '1');
         $platform = self::platform();
-        $arch = self::arch();
+        $arch = self::arch(ArtifactRepository::normalizePlatform($platform) === 'macos');
         if ($mode === 'desktop') {
             ArtifactRepository::assertTarget(
                 ArtifactRepository::normalizePlatform($platform),
@@ -155,7 +155,7 @@ final class Interactive
             '架构' => $arch,
             '打包方式' => $components['mode'] === 'full' ? '完整打包' : '按需打包',
             '可选组件' => $components['components'] === [] ? '仅核心能力' : implode(', ', $components['components']),
-            '保留源码 CLI 工具' => $components['keep_cli_tools'] ? '是（高级配置）' : '否，保留运行依赖',
+            'CLI 兼容选项' => $components['keep_cli_tools'] ? '已启用（构建/签名模块仍会排除）' : '仅保留运行依赖',
             '选择保存' => 'config/build.php',
             '成功后保存打包配置' => 'config/build.conf',
             '额外排除路径' => $exclude !== '' ? $exclude : '无',
@@ -535,13 +535,17 @@ final class Interactive
         ], '1');
     }
 
-    private static function arch(): string
+    private static function arch(bool $universal = false): string
     {
-        return self::select('目标架构', [
+        $options = [
             '1' => ['auto', '自动检测'],
             '2' => ['x86_64', 'x86_64 / AMD64'],
             '3' => ['aarch64', 'AArch64 / ARM64'],
-        ], '1');
+        ];
+        if ($universal) {
+            $options['4'] = ['universal', 'Universal / Intel 与 Apple Silicon'];
+        }
+        return self::select('目标架构', $options, '1');
     }
 
     private static function select(string $label, array $options, string $default): string

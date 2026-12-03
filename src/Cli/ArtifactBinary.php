@@ -53,27 +53,39 @@ final class ArtifactBinary
             && ($optional['flags'] & 0x2000) === 0 && $optional['magic'] === 0x20b;
     }
 
-    /** Support native thin images and big-endian FAT/FAT64 containers with bounded architecture tables. */
+    /** Support native thin images and FAT/FAT64 containers with bounded architecture tables. */
     private static function mach($stream, string $header, int $size, string $arch): bool
     {
-        $cpu = match ($arch) { 'x86_64' => 0x1000007, 'aarch64' => 0x100000c, default => -1 };
-        if (self::thin($header, $cpu)) { return true; }
+        $cpus = match ($arch) {
+            'x86_64' => [0x1000007],
+            'aarch64' => [0x100000c],
+            'universal' => [0x1000007, 0x100000c],
+            default => [-1],
+        };
+        if (count($cpus) === 1 && self::thin($header, $cpus[0])) { return true; }
         $magic = unpack('N', substr($header, 0, 4))[1];
-        if (!in_array($magic, [0xcafebabe, 0xcafebabf], true)) { return false; }
-        $count = unpack('N', substr($header, 4, 4))[1]; $width = $magic === 0xcafebabf ? 32 : 20;
+        if (!in_array($magic, [0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca], true)) { return false; }
+        $bigEndian = in_array($magic, [0xcafebabe, 0xcafebabf], true);
+        $count = unpack($bigEndian ? 'N' : 'V', substr($header, 4, 4))[1];
+        $width = in_array($magic, [0xcafebabf, 0xbfbafeca], true) ? 32 : 20;
         if ($count < 1 || $count > 64 || 8 + $count * $width > $size) { return false; }
-        $found = false;
+        $found = [];
         for ($index = 0; $index < $count; ++$index) {
             $row = self::read($stream, 8 + $index * $width, $width);
-            $fields = unpack($width === 20 ? 'Ncpu/Nsubtype/Noffset/Nsize/Nalign' : 'Ncpu/Nsubtype/NoffsetHigh/Noffset/NsizeHigh/Nsize/Nalign/Nreserved', $row);
+            $format = $width === 20
+                ? ($bigEndian ? 'Ncpu/Nsubtype/Noffset/Nsize/Nalign' : 'Vcpu/Vsubtype/Voffset/Vsize/Valign')
+                : ($bigEndian
+                    ? 'Ncpu/Nsubtype/NoffsetHigh/Noffset/NsizeHigh/Nsize/Nalign/Nreserved'
+                    : 'Vcpu/Vsubtype/Voffset/VoffsetHigh/Vsize/VsizeHigh/Valign/Vreserved');
+            $fields = unpack($format, $row);
             if (($fields['offsetHigh'] ?? 0) !== 0 || ($fields['sizeHigh'] ?? 0) !== 0) { return false; }
             if ($fields['offset'] < 8 + $count * $width || $fields['size'] < 32 || $fields['offset'] > $size - $fields['size']) { return false; }
-            if ($fields['cpu'] === $cpu) {
-                if (!self::thin(self::read($stream, $fields['offset'], 32), $cpu)) { return false; }
-                $found = true;
+            if (in_array($fields['cpu'], $cpus, true)) {
+                if (!self::thin(self::read($stream, $fields['offset'], 32), $fields['cpu'])) { return false; }
+                $found[$fields['cpu']] = true;
             }
         }
-        return $found;
+        return count($found) === count($cpus);
     }
 
     /** Published x86_64/ARM64 Mach-O images are little-endian MH_EXECUTE, not object files or dylibs. */
