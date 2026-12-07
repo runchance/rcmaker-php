@@ -51,6 +51,69 @@ final class DesktopIcon
         return 'icns' . pack('N', 8 + strlen($chunk)) . $chunk;
     }
 
+    /** Convert the default PNG mascot to an ICO understood by the native Windows window. */
+    public static function toIco(string $source): string
+    {
+        $bytes = self::toPng($source);
+        $width = self::pngWidth($bytes);
+        if (!function_exists('imagecreatefromstring') || !function_exists('imagepng')) {
+            throw new RuntimeException('Windows Desktop default icon conversion requires the GD extension.');
+        }
+        $images = self::windowsPngFrames($bytes, $width);
+        $header = pack('vvv', 0, 1, count($images));
+        $offset = 6 + count($images) * 16;
+        $payload = '';
+        foreach ($images as $size => $image) {
+            $dimension = $size === 256 ? 0 : $size;
+            $header .= pack('CCCCvvVV', $dimension, $dimension, 0, 0, 1, 32, strlen($image), $offset);
+            $payload .= $image;
+            $offset += strlen($image);
+        }
+        return $header . $payload;
+    }
+
+    /** Generate alpha-preserving Windows PNG frames up to the ICO maximum of 256 pixels. */
+    private static function windowsPngFrames(string $bytes, int $width): array
+    {
+        $image = @imagecreatefromstring($bytes);
+        if ($image === false) {
+            throw new RuntimeException('Cannot decode the Windows Desktop PNG icon.');
+        }
+        $sizes = array_values(array_filter([16, 24, 32, 48, 64, 128, 256], static fn(int $size): bool => $size <= $width));
+        if ($sizes === []) {
+            $sizes = [$width];
+        }
+        $frames = [];
+        foreach ($sizes as $size) {
+            $frame = imagecreatetruecolor($size, $size);
+            if ($frame === false) {
+                throw new RuntimeException('Cannot allocate a Windows Desktop icon frame.');
+            }
+            imagealphablending($frame, false);
+            imagesavealpha($frame, true);
+            if (!imagecopyresampled($frame, $image, 0, 0, 0, 0, $size, $size, $width, $width)) {
+                throw new RuntimeException('Cannot resize the Windows Desktop icon frame.');
+            }
+            $stream = fopen('php://temp', 'w+b');
+            if ($stream === false) {
+                throw new RuntimeException('Cannot prepare the Windows Desktop icon frame.');
+            }
+            try {
+                if (!imagepng($frame, $stream, 9) || !rewind($stream)) {
+                    throw new RuntimeException('Cannot encode the Windows Desktop icon frame.');
+                }
+                $png = stream_get_contents($stream);
+                if (!is_string($png) || $png === '') {
+                    throw new RuntimeException('Cannot read the Windows Desktop icon frame.');
+                }
+                $frames[$size] = $png;
+            } finally {
+                fclose($stream);
+            }
+        }
+        return $frames;
+    }
+
     private static function readSource(string $source): string
     {
         if (Filesystem::isLinkPath($source) || !is_file($source)) {

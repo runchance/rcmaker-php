@@ -61,6 +61,7 @@ final class BuildBinary
         '/config/desktop_build.php',
         '/config/desktop_icon.png',
         '/config/desktop_icon.icns',
+        '/config/desktop_icon.ico',
         '/config/static_assets_build.php',
         '/config/build.conf',
     ];
@@ -179,6 +180,10 @@ final class BuildBinary
                 ? DesktopIcon::toIcns($iconSource)
                 : DesktopIcon::toPng($iconSource);
             $desktopIconFile = $platform === 'macos' ? 'config/desktop_icon.icns' : 'config/desktop_icon.png';
+        } elseif ($desktop !== null && $platform === 'windows'
+            && in_array(\RC\Config::get('desktop', 'icon'), [null, ''], true)) {
+            $desktopIconBytes = DesktopIcon::toIco(DesktopIcon::resolve(null, $rootPath));
+            $desktopIconFile = 'config/desktop_icon.ico';
         }
         $encrypt = (bool)($options['encrypt'] ?? false);
         $componentProfile = $options['component-profile'] ?? null;

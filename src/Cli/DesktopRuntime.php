@@ -85,10 +85,11 @@ final class DesktopRuntime
         }
     }
 
-    /** Resolve a packaged icon first, retaining external desktop.icon behavior for older packages and Windows. */
+    /** Resolve a packaged icon first, retaining external desktop.icon behavior for older packages. */
     private static function iconPath(array $config, array $build): ?string
     {
-        if (PHP_OS_FAMILY !== 'Windows' && array_key_exists('icon', $build)) {
+        if (array_key_exists('icon', $build) && (PHP_OS_FAMILY !== 'Windows'
+            || ($build['icon'] === 'config/desktop_icon.ico' && in_array($config['icon'] ?? null, [null, ''], true)))) {
             return self::packagedIconPath($build);
         }
         $icon = $config['icon'] ?? null;
@@ -98,11 +99,11 @@ final class DesktopRuntime
         return Filesystem::isAbsolute($icon) ? $icon : phar_path() . '/' . ltrim($icon, '/\\');
     }
 
-    /** Verify one of the two build-owned icon resources and return a native filesystem path. */
+    /** Verify a build-owned icon resource and return a native filesystem path. */
     private static function packagedIconPath(array $build): string
     {
         $relative = $build['icon'] ?? null;
-        if (!in_array($relative, ['config/desktop_icon.png', 'config/desktop_icon.icns'], true)) {
+        if (!in_array($relative, ['config/desktop_icon.png', 'config/desktop_icon.icns', 'config/desktop_icon.ico'], true)) {
             throw new RuntimeException('Invalid packaged Desktop icon path.');
         }
         if ((PHP_OS_FAMILY === 'Linux' && $relative !== 'config/desktop_icon.png')
@@ -180,7 +181,9 @@ final class DesktopRuntime
         }
         if (($extension === 'png' && !str_starts_with($contents, "\x89PNG\r\n\x1a\n"))
             || ($extension === 'icns' && (substr($contents, 0, 4) !== 'icns'
-                || unpack('N', substr($contents, 4, 4))[1] !== $size))) {
+                || unpack('N', substr($contents, 4, 4))[1] !== $size))
+            || ($extension === 'ico' && (substr($contents, 0, 4) !== "\0\0\1\0"
+                || $size < 22 || unpack('v', substr($contents, 4, 2))[1] < 1))) {
             throw new RuntimeException('Packaged Desktop icon resource has an invalid format: ' . $path);
         }
         return $contents;
