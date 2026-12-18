@@ -142,7 +142,11 @@ class Route{
         return $definition['route'];
     }
 
-    /** Internal collector hook: attach one definition to the active RC group without touching the handler. */
+    /**
+     * Class handlers are constructed per request. An explicit object is shallow-cloned
+     * on dispatch. Closures and non-cloneable callables retain their registered identity
+     * and must not hold mutable request state. Use __clone() to reset nested state.
+     */
     public static function createDefinition($callback): array
     {
         $route = new static;

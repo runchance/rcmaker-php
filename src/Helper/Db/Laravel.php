@@ -181,9 +181,8 @@ class Laravel implements Bootstrap
             self::$capsule->addConnection($settings, $name);
         }
         $connection = $manager->connection($name);
-        if ($scoped) { return $connection; }
-        self::$dbs[$type][(string) $id] = $connection;
-        return self::requestConnection($connection);
+        if (!$scoped) { self::$dbs[$type][(string) $id] = $connection; }
+        return $connection;
     }
 
     private static function requestConnection(ConnectionInterface $connection): ConnectionInterface

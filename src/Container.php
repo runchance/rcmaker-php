@@ -51,11 +51,19 @@ class Container{
         if (is_file($file)) {
             return class_exists($name) || self::loadClass($file, $name);
         }
-        // Keep explicitly mapped controllers outside apps/ discoverable, including optimized class maps.
-        if (class_exists(\Composer\Autoload\ClassLoader::class, false)) {
-            foreach (\Composer\Autoload\ClassLoader::getRegisteredLoaders() as $loader) {
-                if (isset($loader->getClassMap()[$name])) { return class_exists($name); }
+        // Only conventional path misses reach this branch. Preserve SPL order and Composer's
+        // own namespace/fallback rules, but discard its negative cache after this lookup.
+        foreach (spl_autoload_functions() as $autoload) {
+            if (is_array($autoload) && $autoload[0] instanceof \Composer\Autoload\ClassLoader
+                && $autoload[1] === 'loadClass') {
+                $loader = clone $autoload[0];
+                // A clone still shares APCu with the registered loader.
+                if ($loader->getApcuPrefix() !== null) { $loader->setApcuPrefix(null); }
+                $loader->loadClass($name);
+            } else {
+                $autoload($name);
             }
+            if (class_exists($name, false)) { return true; }
         }
         return false;
     }

@@ -4,13 +4,52 @@ declare(strict_types=1);
 
 namespace RC\Helper\Db\ThinkOrm;
 
+use RC\Helper\Db\CoroutineScope;
+use RC\Helper\Db\PdoFailure;
 use RC\Helper\Db\PostgresSql;
 use RC\Helper\Db\SqlParameters;
 
-/** Preserve native execution/retry/transaction policy while selecting lexical modes from its actual PDO. */
+/** Use the actual PDO's lexical modes and isolate failed coroutine sessions. */
 trait BoundQueryConnection
 {
     private array $rcBoundExecutions = [];
+
+    /** Think calls isBreak before wrapping a statement or BEGIN error. Never replay a lost operation. */
+    protected function isBreak($e): bool
+    {
+        if ($this->discardLostCoroutineConnection($e)) { return false; }
+        return parent::isBreak($e);
+    }
+
+    private function discardLostCoroutineConnection(\Throwable $error): bool
+    {
+        if (!extension_loaded('swoole') || !PdoFailure::isDisconnect($error) || !($scope = CoroutineScope::current())) {
+            return false;
+        }
+        // A retained connection may fail again after the same key has been replaced.
+        $key = array_search($this, $scope->think, true);
+        if ($key !== false) { unset($scope->think[$key]); }
+        return true;
+    }
+
+    // Native COMMIT and ROLLBACK call PDO directly without the isBreak hook.
+    public function commit(): void
+    {
+        try { parent::commit(); }
+        catch (\PDOException|\ErrorException $error) {
+            $this->discardLostCoroutineConnection($error);
+            throw $error;
+        }
+    }
+
+    public function rollback(): void
+    {
+        try { parent::rollback(); }
+        catch (\PDOException|\ErrorException $error) {
+            $this->discardLostCoroutineConnection($error);
+            throw $error;
+        }
+    }
 
     /** Ordinary SQL keeps the native fast path; only owned subqueries or PostgreSQL CR comments need adaptation. */
     public function getPDOStatement(string $sql, array $bind = [], bool $master = false, bool $procedure = false): \PDOStatement

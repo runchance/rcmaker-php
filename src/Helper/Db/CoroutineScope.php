@@ -55,7 +55,15 @@ final class CoroutineScope
         if (isset($config['pdo']) || !empty($config['option'][\PDO::ATTR_PERSISTENT])) {
             throw new \InvalidArgumentException('Swoole coroutines require independent, non-persistent Medoo connections.');
         }
-        return $this->medoo[$type][$key] = new $class($config);
+        $connection = new $class($config);
+        if ($connection instanceof Medoo\Medoo && $type !== 'sqlite') {
+            $owner = \WeakReference::create($this);
+            $connection->onRcmakerDisconnect(static function ($failed) use ($owner, $type, $key): void {
+                $scope = $owner->get();
+                if (($scope->medoo[$type][$key] ?? null) === $failed) { unset($scope->medoo[$type][$key]); }
+            });
+        }
+        return $this->medoo[$type][$key] = $connection;
     }
 
     public static function finish(): void

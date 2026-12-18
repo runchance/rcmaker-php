@@ -633,12 +633,16 @@ class Controller{
 			$response->bad($request,'404');
 			return null;
 		}
+		$controller_class_file = $appdir.'/controller/'.$controller.'.php';
 		if(!is_phar() && !self::isPathInBase($appdir, Config::get('app','apps_path') ?? BASE_PATH.'/apps')){
-			$response->bad($request,'404');
-			return null;
+			// Configured apps may live entirely in an autoloader. Never include an out-of-tree path.
+			if(file_exists($appdir) || is_link($appdir) || ($app !== self::$_config['default_app'] && !isset(self::$_config['app'][$app]))){
+				$response->bad($request,'404');
+				return null;
+			}
+			$controller_class_file = '';
 		}
 		$controller_class = "".$name."\\$appNamespace\\controller\\$controller";
-		$controller_class_file = $appdir.'/controller/'.$controller.'.php';
 		$request->setGet($args);
 		$request->app = ['app'=>$app,'controller'=>$controller,'action'=>$action,'class'=>$controller_class];
 		if(!class_exists($controller_class, false)){
@@ -968,6 +972,14 @@ class Controller{
     }
 
 	protected static function initial($call, $args = null){
+        // Registered objects retain their constructor arguments. Cache the prototype,
+        // and clone it only when middleware actually dispatches a request.
+        if (is_object($call) && !$call instanceof \Closure) { $call = [$call, '__invoke']; }
+        if (is_array($call) && is_object($call[0]) && (new \ReflectionObject($call[0]))->isCloneable()) {
+            [$prototype, $method] = $call;
+            $args ??= [];
+            return static fn($request) => (clone $prototype)->$method($request, ...$args);
+        }
 		if ($args === null) {
             $callback = $call;
         } else {

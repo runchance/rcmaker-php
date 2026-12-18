@@ -10,7 +10,12 @@ final class PdoFailure extends \PDOException
     /** Capture the failing object's errorInfo before cursor cleanup can replace its native state. */
     public static function fromPdo(\PDO|\PDOStatement $source, string $fallback): self
     {
-        $info = $source->errorInfo();
+        return self::fromErrorInfo($source->errorInfo(), $fallback);
+    }
+
+    /** @internal Some adapters retain only the statement's errorInfo on a silent failure. */
+    public static function fromErrorInfo(array $info, string $fallback): self
+    {
         if (!is_string($info[0] ?? null) || !preg_match('/\A[A-Z0-9]{5}\z/D', $info[0])
             || in_array($info[0], ['00000', '02000'], true)) {
             $info = ['HY000', null, $fallback];

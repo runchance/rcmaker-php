@@ -129,6 +129,11 @@ trait ManagedConnection
     public function beginTransaction()
     {
         $this->assertRcmakerTransaction();
+        // A caller can retain the native connection before the HTTP request begins.
+        if (IS_CLI) {
+            $connection = $this;
+            \RC\Worker::trackDatabase('laravel', $connection);
+        }
         $level = $this->transactionLevel();
         try {
             return parent::beginTransaction();

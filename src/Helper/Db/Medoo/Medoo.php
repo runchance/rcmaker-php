@@ -6,6 +6,7 @@ namespace RC\Helper\Db\Medoo;
 
 use InvalidArgumentException;
 use PDO;
+use RC\Helper\Db\PdoFailure;
 
 if (!class_exists(\Medoo\Medoo::class)) {
     require_once dirname(__DIR__, 3) . '/ThirdParty/medoo/src/Medoo.php';
@@ -28,19 +29,41 @@ class Medoo extends \Medoo\Medoo
     private array $postgresPrimaryKeys = [];
     private ?string $postgresInsertId = null;
     private ?string $postgresReturningColumn = null;
+    private ?\Closure $disconnectHandler = null;
+
+    /** @internal A failing statement must never reconnect or replay itself. */
+    public function onRcmakerDisconnect(\Closure $handler): void
+    {
+        $this->disconnectHandler = $handler;
+    }
+
+    /** @internal SDB's manual transaction methods also operate directly on the PDO. */
+    public function discardIfDisconnected(\Throwable $error): void
+    {
+        if ($this->disconnectHandler !== null && PdoFailure::isDisconnect($error)) {
+            $handler = $this->disconnectHandler;
+            $this->disconnectHandler = null;
+            $handler($this);
+        }
+    }
 
     /** Own one transaction: action(fn($db) => ...); only a strict false result requests rollback. */
     public function action(callable $actions): void
     {
         $pdo = $this->pdo;
         if ($pdo === null) { throw new InvalidArgumentException('Database connection is not initialized.'); }
-        if ($pdo->beginTransaction() === false) {
-            throw \RC\Helper\Db\PdoFailure::fromPdo($pdo, 'Could not begin the Medoo action transaction.');
-        }
-
+        $begun = false;
+        $inCallback = false;
         $rollbackAttempted = false;
         try {
-            if ($actions($this) === false) {
+            if ($pdo->beginTransaction() === false) {
+                throw PdoFailure::fromPdo($pdo, 'Could not begin the Medoo action transaction.');
+            }
+            $begun = true;
+            $inCallback = true;
+            $result = $actions($this);
+            $inCallback = false;
+            if ($result === false) {
                 $rollbackAttempted = true;
                 if ($pdo->rollBack() === false) {
                     throw \RC\Helper\Db\PdoFailure::fromPdo($pdo, 'Could not roll back the Medoo action transaction.');
@@ -49,10 +72,12 @@ class Medoo extends \Medoo\Medoo
                 throw \RC\Helper\Db\PdoFailure::fromPdo($pdo, 'Could not commit the Medoo action transaction.');
             }
         } catch (\Throwable $error) {
-            if (!$rollbackAttempted) {
+            // A business callback may also use unrelated database connections.
+            if (!$inCallback) { $this->discardIfDisconnected($error); }
+            if ($begun && !$rollbackAttempted) {
                 try {
                     if ($pdo->inTransaction()) { $pdo->rollBack(); }
-                } catch (\Throwable) {}
+                } catch (\Throwable $cleanup) { $this->discardIfDisconnected($cleanup); }
             }
             throw $error;
         }
@@ -61,12 +86,22 @@ class Medoo extends \Medoo\Medoo
     /** Keep PDO comment recognition aligned with PostgreSQL without changing bindings or dry-run connection behavior. */
     public function exec(string $statement, array $map = [], ?callable $callback = null): ?\PDOStatement
     {
-        if ($this->type === 'pgsql' && str_contains($statement, "\r") && str_contains($statement, '--')
-            && !$this->testMode && !$this->debugMode && $this->pdo instanceof PDO) {
-            $this->statement = $this->errorInfo = $this->error = null;
-            $statement = \RC\Helper\Db\PostgresSql::forPdo($statement, $this->pdo);
+        try {
+            if ($this->type === 'pgsql' && str_contains($statement, "\r") && str_contains($statement, '--')
+                && !$this->testMode && !$this->debugMode && $this->pdo instanceof PDO) {
+                $this->statement = $this->errorInfo = $this->error = null;
+                $statement = \RC\Helper\Db\PostgresSql::forPdo($statement, $this->pdo);
+            }
+            $result = parent::exec($statement, $map, $callback);
+            // Native callers may have switched PDO to silent mode.
+            if ($result === null && $this->errorInfo) {
+                $this->discardIfDisconnected(PdoFailure::fromErrorInfo($this->errorInfo, 'Medoo statement failed.'));
+            }
+            return $result;
+        } catch (\PDOException|\ErrorException $error) {
+            $this->discardIfDisconnected($error);
+            throw $error;
         }
-        return parent::exec($statement, $map, $callback);
     }
 
     /** Clear table/identity metadata after low-level PDO/exec schema or session changes; query/create/drop do this automatically. */

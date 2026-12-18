@@ -485,7 +485,18 @@ function database($engine='',$type=null,$id=1,$class=null,$config=null,$support=
         }
         if(!isset($DB[$engine][$type][$key])){
             if($engine === 'medoo'){
-                $DB[$engine][$type][$key] = new $_class[$engine]($config['connections'][$type]);
+                $connection = $DB[$engine][$type][$key] = new $_class[$engine]($config['connections'][$type]);
+                if ($connection instanceof \RC\Helper\Db\Medoo\Medoo && $type !== 'sqlite') {
+                    $connection->onRcmakerDisconnect(static function ($failed) use (&$DB, &$_heartbeat, $type, $key): void {
+                        if (($DB['medoo'][$type][$key] ?? null) !== $failed) { return; }
+                        $timer = $_heartbeat['medoo'][$type][$key] ?? null;
+                        unset($DB['medoo'][$type][$key], $_heartbeat['medoo'][$type][$key]);
+                        if ($timer !== null) {
+                            if (Config::get('app', 'cli_frame') === 'swoole') { \Swoole\Timer::clear($timer); }
+                            else { \Workerman\Timer::del($timer); }
+                        }
+                    });
+                }
             }elseif($engine === 'think'){
                 // A null slot retains the reference held by existing Think facade classes.
                 $reconnect = array_key_exists($key, $DB[$engine][$type] ?? []) && method_exists($_class[$engine], 'reconnect');
@@ -494,7 +505,7 @@ function database($engine='',$type=null,$id=1,$class=null,$config=null,$support=
                     : $_class[$engine]::connection($config, $type, $id);
             }
         }
-        if(!isset($_heartbeat[$engine][$type][$key]) && IS_CLI && $type !== 'mongodb'){
+        if(!isset($_heartbeat[$engine][$type][$key]) && IS_CLI && $type !== 'mongodb' && $type !== 'sqlite'){
             $frame = Config::get('app', 'cli_frame');
             if($frame === 'swoole' || ($frame === 'workerman' && class_exists(\Workerman\Worker::class, false)
                 && \Workerman\Worker::$globalEvent !== null)){
@@ -507,6 +518,7 @@ function database($engine='',$type=null,$id=1,$class=null,$config=null,$support=
                         if($result !== false && $result !== null){ return; }
                         throw new \RuntimeException('No heartbeat result.');
                     } catch (\Throwable $error) {
+                        error_log("[db] $engine/$type heartbeat failed: " . $error->getMessage());
                         if(($DB[$engine][$type][$key] ?? null) !== $connection){ return; }
                         if($engine === 'think'){ $DB[$engine][$type][$key] = null; }
                         else{ unset($DB[$engine][$type][$key]); }
@@ -516,7 +528,6 @@ function database($engine='',$type=null,$id=1,$class=null,$config=null,$support=
                         if($engine === 'think' && $connection !== null){
                             try { $connection->close(); } catch (\Throwable) {}
                         }
-                        error_log("[db] $engine/$type heartbeat failed: " . $error->getMessage());
                     }
                 };
                 $timer = $frame === 'workerman' ? \Workerman\Timer::add(240, $tick) : \Swoole\Timer::tick(240000, $tick);

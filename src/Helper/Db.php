@@ -692,6 +692,16 @@ class Db{
 		}
 	}
 
+	private function medooTransaction(string $method, string $message): void {
+		$pdo = $this->connect->pdo;
+		try {
+			if ($pdo->$method() === false) { throw \RC\Helper\Db\PdoFailure::fromPdo($pdo, $message); }
+		} catch (\PDOException|\ErrorException $error) {
+			if ($this->connect instanceof \RC\Helper\Db\Medoo\Medoo) { $this->connect->discardIfDisconnected($error); }
+			throw $error;
+		}
+	}
+
 	public function cm(){
 		return $this->commit();
 	}
@@ -705,10 +715,7 @@ class Db{
 				return $this->connect->commit();
 			break;
 			case 'medoo':
-				$pdo = $this->connect->pdo;
-				if ($pdo->commit() === false) {
-					throw \RC\Helper\Db\PdoFailure::fromPdo($pdo, 'Could not commit the SDB transaction.');
-				}
+				$this->medooTransaction('commit', 'Could not commit the SDB transaction.');
 			break;
 		}
 	}
@@ -726,10 +733,7 @@ class Db{
 				return $this->connect->rollback();
 			break;
 			case 'medoo':
-				$pdo = $this->connect->pdo;
-				if ($pdo->rollBack() === false) {
-					throw \RC\Helper\Db\PdoFailure::fromPdo($pdo, 'Could not roll back the SDB transaction.');
-				}
+				$this->medooTransaction('rollBack', 'Could not roll back the SDB transaction.');
 			break;
 		}
 	}
@@ -761,10 +765,7 @@ class Db{
 				$this->connect->beginTransaction();
 			break;
 			case 'medoo':
-				$pdo = $this->connect->pdo;
-				if ($pdo->beginTransaction() === false) {
-					throw \RC\Helper\Db\PdoFailure::fromPdo($pdo, 'Could not begin the SDB transaction.');
-				}
+				$this->medooTransaction('beginTransaction', 'Could not begin the SDB transaction.');
 			break;
 
 		}
