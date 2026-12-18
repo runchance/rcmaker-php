@@ -208,12 +208,46 @@ class Response extends NativeResponse
                 foreach ($tags[0] as $tag) { if (preg_replace('/\AW\//', '', $tag) === preg_replace('/\AW\//', '', $etag)) { $match = true; break; } }
             }
             if ($match) { $this->withStatus($safe ? 304 : 412)->withBody(''); }
-            return $this;
-        }
-        if ($safe && ($date = self::httpDate($this->request->header('if-modified-since', ''))) !== null && $modified <= $date) {
+        } elseif ($safe && ($date = self::httpDate($this->request->header('if-modified-since', ''))) !== null && $modified <= $date) {
             $this->withStatus(304)->withBody('');
         }
+        if ($this->status === 200 && $this->file === null && !isset($this->headers['Content-Encoding'])) {
+            $this->applyRange($this->request, strlen($this->body));
+        }
         return $this;
+    }
+
+    /** One byte range over the selected identity representation. Ignore unknown units and multipart requests. */
+    private function applyRange($request, int $size): void
+    {
+        $this->header('Accept-Ranges', 'bytes');
+        if (!$request || $request->method() !== 'GET') { return; }
+        $range = $request->header('range', '');
+        if (!$range || !preg_match('/\Abytes=(\d*)-(\d*)\z/i', trim($range), $parts)
+            || ($parts[1] === '' && $parts[2] === '')) { return; }
+        $validator = trim((string) $request->header('if-range', ''));
+        if ($validator !== '') {
+            if ($validator[0] === '"') {
+                if ($validator !== $this->getHeader('ETag')) { return; }
+            } elseif (($date = self::httpDate($validator)) === null || $date !== self::httpDate($this->getHeader('Last-Modified'))) {
+                return;
+            }
+        }
+        $suffix = $parts[1] === '';
+        $start = $suffix ? max(0, $size - (int) $parts[2]) : (int) $parts[1];
+        $end = $suffix || $parts[2] === '' ? $size - 1 : min($size - 1, (int) $parts[2]);
+        if ($start >= $size || $end < $start) {
+            $this->withStatus(416)->withBody('')->header('Content-Range', "bytes */$size")->header('Content-Length', '0');
+            return;
+        }
+        $length = $end - $start + 1;
+        if ($this->file !== null) {
+            $this->file['offset'] = $start;
+            $this->file['length'] = $length;
+        } else {
+            $this->body = substr($this->body, $start, $length);
+        }
+        $this->withStatus(206)->header('Content-Range', "bytes $start-$end/$size")->header('Content-Length', (string) $length);
     }
 
     /** Compatibility extension point; use HTTP dates, not the application's timezone label. */
@@ -255,7 +289,7 @@ class Response extends NativeResponse
         $forbidden = $this->bodyForbidden();
         $copy = $head || $forbidden ? clone $this : $this;
         if ($copy->version === '1.0' && isset($copy->headers['Transfer-Encoding'])) { throw new \LogicException('Chunked responses require HTTP/1.1.'); }
-        if ($copy->file !== null && !$forbidden) { $copy->prepareFileHeaders(); }
+        if ($copy->file !== null && !$forbidden) { $copy->prepareFileHeaders($request ?? $this->request); }
         if ($head || $forbidden) {
             $copy->headLength = $copy->file !== null ? (int) $copy->headers['Content-Length'] : strlen($copy->body);
             $copy->omitBody = true; $copy->file = null;
@@ -264,7 +298,7 @@ class Response extends NativeResponse
     }
 
     /** Add native-equivalent file metadata without serializing/reparsing an entire HTTP response. */
-    private function prepareFileHeaders(): void
+    private function prepareFileHeaders($request): void
     {
         $file = $this->file['file']; clearstatcache(true, $file); $size = filesize($file);
         if ($size === false) { throw new \RuntimeException('Cannot inspect response file size.'); }
@@ -273,13 +307,18 @@ class Response extends NativeResponse
         if (($offset !== 0 && $offset >= $size) || $length > $size - $offset) { throw new \InvalidArgumentException('Response file range exceeds its size.'); }
         if (isset($this->headers['Transfer-Encoding'])) { throw new \InvalidArgumentException('File responses cannot use chunked Transfer-Encoding.'); }
         $bytes = $length ?: $size - $offset;
-        $this->header('Content-Length', (string) $bytes)->header('Accept-Ranges', 'bytes');
+        $this->header('Content-Length', (string) $bytes);
         if ($offset || $length) { $this->header('Content-Range', 'bytes ' . $offset . '-' . ($offset + $bytes - 1) . '/' . $size)->withStatus(206); }
         if (!isset($this->headers['Content-Type'])) { $this->header('Content-Type', $this->getMimeType(strtolower(pathinfo($file, PATHINFO_EXTENSION)))); }
         if (!isset($this->headers['Last-Modified'])) {
             $modified = filemtime($file);
             if ($modified === false) { throw new \RuntimeException('Cannot inspect response file timestamp.'); }
             $this->header('Last-Modified', gmdate('D, d M Y H:i:s', $modified) . ' GMT');
+        }
+        if (!$offset && !$length && $this->status === 200 && !isset($this->headers['Content-Encoding'])) {
+            $this->applyRange($request, $size);
+        } else {
+            $this->header('Accept-Ranges', 'bytes');
         }
         if (!isset($this->headers['Content-Disposition']) && $this->headers['Content-Type'] === 'application/octet-stream') {
             $name = preg_replace('/["\\\\\x00-\x1f\x7f]/', '', basename($file)) ?: 'download';

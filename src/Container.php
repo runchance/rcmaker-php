@@ -45,6 +45,31 @@ class Container{
         return new $name(... array_values($constructor));
     }
 
+    /** Do not send arbitrary URL segments to Composer's process-lifetime missingClasses cache. */
+    public static function loadController(string $file, string $name): bool
+    {
+        if (is_file($file)) {
+            return class_exists($name) || self::loadClass($file, $name);
+        }
+        // Keep explicitly mapped controllers outside apps/ discoverable, including optimized class maps.
+        if (class_exists(\Composer\Autoload\ClassLoader::class, false)) {
+            foreach (\Composer\Autoload\ClassLoader::getRegisteredLoaders() as $loader) {
+                if (isset($loader->getClassMap()[$name])) { return class_exists($name); }
+            }
+        }
+        return false;
+    }
+
+    /** Validate on a route miss. Cache the factory, never an instance containing request data. */
+    public static function controllerCallback(string $class, string $method): ?\Closure
+    {
+        if (!method_exists($class, '__call')
+            && (!method_exists($class, $method) || !(new \ReflectionMethod($class, $method))->isPublic())) {
+            return null;
+        }
+        return static fn($request, ...$args) => (new $class())->$method($request, ...$args);
+    }
+
     /** Include each trusted class file once per process; never cache paths that do not exist. */
     public static function loadClass($class,$class_name){
         if (\class_exists($class_name,false)) {

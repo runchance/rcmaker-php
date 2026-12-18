@@ -473,76 +473,58 @@ function database($engine='',$type=null,$id=1,$class=null,$config=null,$support=
         }
         $config = $configTmp;
         
-        switch($engine){
-            case 'medoo':
-                $DB[$engine][$type][$key] = $DB[$engine][$type][$key] ?? new $_class[$engine]($config['connections'][$type]);
-                if(!isset($_heartbeat[$engine][$type][$key]) && IS_CLI && $type!=='mongodb'){
-                    $heartbeatFrame = Config::get('app','cli_frame');
-                    // Standalone scripts have no running loop; a later APP lookup may register the heartbeat.
-                    if($heartbeatFrame=='workerman' && class_exists(\Workerman\Worker::class, false) && \Workerman\Worker::$globalEvent !== null){
-                        $timer_id = \Workerman\Timer::add(240, function () use ($DB, $engine, $type, $key, &$timer_id) {
-                            try {
-                                $DB[$engine][$type][$key]->query('select 1');
-                            } catch (\Throwable $e) {
-                                // 记录日志（可选）
-                                echo "Heartbeat error ({$key}): " . $e->getMessage() . PHP_EOL;
-                                // 删除定时器
-                                \Workerman\Timer::del($timer_id);
-                                echo "Heartbeat timer deleted for {$key}" . PHP_EOL;
-                            }
-                        });
-                        $_heartbeat[$engine][$type][$key] = 'workerman';
-                    }
-                    if($heartbeatFrame=='swoole'){
-                        $_heartbeat[$engine][$type][$key] = 'swoole';
-                        $timer_id = \Swoole\Timer::tick(240000, function ($timer_id) use ($DB, $engine, $type, $key) {
-                            try {
-                                $DB[$engine][$type][$key]->query('select 1');
-                            } catch (\Throwable $e) {
-                                echo "Heartbeat error ({$key}): " . $e->getMessage() . PHP_EOL;
-                                // 清除 Swoole 定时器
-                                \Swoole\Timer::clear($timer_id);
-                                echo "Heartbeat timer cleared for {$key}" . PHP_EOL;
-                            }
-                        });
-                    }
-                }
-            break;
-            case 'think':
-                if(!isset($DB[$engine][$type][$key])){
-                    $DB[$engine][$type][$key] = $_class[$engine]::connection($config, $type, $id);
-                }
-                    if(!isset($_heartbeat[$engine][$type][$key]) && IS_CLI && $type!=='mongodb'){
-                        $heartbeatFrame = Config::get('app','cli_frame');
-                        if($heartbeatFrame=='workerman' && class_exists(\Workerman\Worker::class, false) && \Workerman\Worker::$globalEvent !== null){
-                            $timer_id = \Workerman\Timer::add(240, function () use (&$DB, $engine, $type, $key, &$timer_id) {
-                                try {
-                                    $DB[$engine][$type][$key]->query('select 1');
-                                } catch (\Throwable $e) {
-                                    // 记录日志（可选）
-                                    echo "Heartbeat error ({$key}): " . $e->getMessage() . PHP_EOL;
-                                    // 删除定时器
-                                    \Workerman\Timer::del($timer_id);
-                                    echo "Heartbeat timer deleted for {$key}" . PHP_EOL;
-                                }
-                            });
-                            $_heartbeat[$engine][$type][$key] = 'workerman';
+        if (IS_CLI && extension_loaded('swoole') && ($scope = \RC\Helper\Db\CoroutineScope::current())) {
+            // No process cache or heartbeat may retain a coroutine's connection.
+            if ($engine === 'medoo') {
+                return $scope->medoo($_class[$engine], $config['connections'][$type], $type, $key);
+            }
+            if ($engine === 'think') {
+                $connection = $_class[$engine]::connection($config, $type, $id);
+                return $native ? $connection : \RC\Helper\Db\ThinkOrm\StaticFacade::rcmakerBind($connection, $config, $type, $id, $key);
+            }
+        }
+        if(!isset($DB[$engine][$type][$key])){
+            if($engine === 'medoo'){
+                $DB[$engine][$type][$key] = new $_class[$engine]($config['connections'][$type]);
+            }elseif($engine === 'think'){
+                // A null slot retains the reference held by existing Think facade classes.
+                $reconnect = array_key_exists($key, $DB[$engine][$type] ?? []) && method_exists($_class[$engine], 'reconnect');
+                $DB[$engine][$type][$key] = $reconnect
+                    ? $_class[$engine]::reconnect($config, $type, $id)
+                    : $_class[$engine]::connection($config, $type, $id);
+            }
+        }
+        if(!isset($_heartbeat[$engine][$type][$key]) && IS_CLI && $type !== 'mongodb'){
+            $frame = Config::get('app', 'cli_frame');
+            if($frame === 'swoole' || ($frame === 'workerman' && class_exists(\Workerman\Worker::class, false)
+                && \Workerman\Worker::$globalEvent !== null)){
+                $timer = null;
+                $tick = static function () use (&$DB, &$_heartbeat, $engine, $type, $key, $frame, &$timer): void {
+                    if(($_heartbeat[$engine][$type][$key] ?? null) !== $timer){ return; }
+                    $connection = $DB[$engine][$type][$key] ?? null;
+                    try {
+                        $result = $connection?->query('select 1');
+                        if($result !== false && $result !== null){ return; }
+                        throw new \RuntimeException('No heartbeat result.');
+                    } catch (\Throwable $error) {
+                        if(($DB[$engine][$type][$key] ?? null) !== $connection){ return; }
+                        if($engine === 'think'){ $DB[$engine][$type][$key] = null; }
+                        else{ unset($DB[$engine][$type][$key]); }
+                        unset($_heartbeat[$engine][$type][$key]);
+                        if($frame === 'workerman'){ \Workerman\Timer::del($timer); }
+                        else{ \Swoole\Timer::clear($timer); }
+                        if($engine === 'think' && $connection !== null){
+                            try { $connection->close(); } catch (\Throwable) {}
                         }
-                        if($heartbeatFrame=='swoole'){
-                            $_heartbeat[$engine][$type][$key] = 'swoole';
-                            $timer_id = \Swoole\Timer::tick(240000, function ($timer_id) use (&$DB, $engine, $type, $key) {
-                                try {
-                                    $DB[$engine][$type][$key]->query('select 1');
-                                } catch (\Throwable $e) {
-                                    echo "Heartbeat error ({$key}): " . $e->getMessage() . PHP_EOL;
-                                    // 清除 Swoole 定时器
-                                    \Swoole\Timer::clear($timer_id);
-                                    echo "Heartbeat timer cleared for {$key}" . PHP_EOL;
-                                }
-                            });
-                        }
+                        error_log("[db] $engine/$type heartbeat failed: " . $error->getMessage());
                     }
-            break;
+                };
+                $timer = $frame === 'workerman' ? \Workerman\Timer::add(240, $tick) : \Swoole\Timer::tick(240000, $tick);
+                if($timer !== false){ $_heartbeat[$engine][$type][$key] = $timer; }
+            }
+        }
+        if(IS_CLI && isset($DB[$engine][$type][$key])){
+            Worker::trackDatabase($engine, $DB[$engine][$type][$key]);
         }
     }
     if ($engine === 'think' && !$native) {

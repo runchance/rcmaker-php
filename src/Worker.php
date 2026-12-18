@@ -21,8 +21,10 @@ class Worker{
 	protected static $_requests = [];
 	protected static $_responses = [];
 	protected static $_gracefulStopTimer = null;
+	private static float $recycleTimeout = 30;
 	protected static $_maxRequestCount = 1000000;
 	protected static $_activeRequestCount = 0;
+	private static array $requestDatabases = [];
 	protected static $_restartPending = false;
 	protected static $_pid = null;
 	protected static $_count = 0;
@@ -52,6 +54,16 @@ class Worker{
 	    'context',
 	    'enable_static_file',
 	    'enable_static_php',
+	    'enable_static_gzip',
+	    'enable_static_preload',
+	    'static_preload_extensions',
+	    'static_preload_time_limit',
+	    'static_preload_max_file_bytes',
+	    'static_preload_max_bytes',
+	    'static_only',
+	    'static_encryption',
+	    'index_default',
+	    'recycle_timeout',
 	    'handler',
 	    'bootstrap',
 	    'constructor',
@@ -144,6 +156,8 @@ class Worker{
 			\date_default_timezone_set($timezone);
 		}
 		Middleware::load(Config::get('middleware', null, true) ?? []);
+		$timeout = $runtimeConfig['recycle_timeout'] ?? 30;
+		self::$recycleTimeout = is_numeric($timeout) && $timeout > 0 && is_finite((float)$timeout) ? (float)$timeout : 30;
 		static::$_maxRequestCount = max(1, (int)($runtimeConfig['max_request'] ?? static::$_maxRequestCount));
 		if(Config::get('app','count') !== true){
 			Stopwatch::$_framework = null;
@@ -177,7 +191,7 @@ class Worker{
 			Http::requestClass(\RC\Http\Workerman\Request::class);
 			static::bootApplicationRuntime($worker, $runtimeConfig, $processConfig, $processName);
 			\register_shutdown_function(function ($startTime) {
-				if(\time() - $startTime <= 1){
+				if(Workerman::getStatus() !== Workerman::STATUS_SHUTDOWN && \time() - $startTime <= 1){
 					\sleep(1);
 				}
 			}, \time());
@@ -364,6 +378,20 @@ class Worker{
 	/** Only retiring sockets get this wrapper; ordinary request dispatch has no extra state check. */
 	private static function beginRecycle():void{
 		static::$_worker->unlisten();
+		// Keep the deadline armed through native graceful stop, which can also wait on outgoing connections.
+		Timer::add(self::$recycleTimeout, static function():void{
+			try {
+				try { Workerman::log('[max_request] recycle timeout, closing remaining connections in worker ' . getmypid()); }
+				catch (\Throwable) {}
+				static::$_worker->stop();
+				foreach(static::$_worker->connections as $connection){
+					$connection->destroy();
+				}
+			} finally {
+				// This timer is installed only in the retiring APP child.
+				exit(0);
+			}
+		}, [], false);
 		foreach(static::$_worker->connections as $connection){
 			$onMessage = $connection->onMessage;
 			if(!is_callable($onMessage)){ continue; }
@@ -427,6 +455,31 @@ class Worker{
 			$worker->shutdown();
 		}
 	}
+	private static function requestContext():int{
+		if(self::$_frame === 'swoole' && extension_loaded('swoole')){
+			return \Swoole\Coroutine::getCid();
+		}
+		$fiber = \Fiber::getCurrent();
+		return $fiber ? spl_object_id($fiber) : 0;
+	}
+
+	/** @internal Register only connections borrowed inside HTTP dispatch, once per object, never scan the pool. */
+	public static function trackDatabase(string $engine, object &$connection):void{
+		if(!self::$requestDatabases){ return; }
+		$scope = self::requestContext();
+		$id = spl_object_id($connection);
+		if(!isset(self::$requestDatabases[$scope]) || isset(self::$requestDatabases[$scope][$id])){ return; }
+		// Coroutine-owned connections are already registered for rollback, including model queries.
+		if(self::$_frame === 'swoole' && $scope > 0 && \RC\Helper\Db\CoroutineScope::current()?->owns($engine, $connection)){
+			return;
+		}
+		// A suspended request may still own a transaction on the same configured connection ID.
+		if(count(self::$requestDatabases) > 1 && \RC\Helper\Db::transactionActive($engine, $connection)){
+			throw new \LogicException('Database transaction belongs to another request. Use a separate connection ID.');
+		}
+		self::$requestDatabases[$scope][$id] = [$engine, $connection, &$connection];
+	}
+
 	public static function onMessage($connection,$request,$config){
 		static $request_count = 0;
 		static::$_activeRequestCount++;
@@ -441,6 +494,8 @@ class Worker{
         }
         $id = self::$_frame=='workerman' ? $connection->id : $connection->fd;
 		list($RCrequest, $RCresponse) = static::createRequestScope($id);
+		$scope = self::requestContext();
+		self::$requestDatabases[$scope] = [];
         try {
 			$RCrequest->set($request,$id,$RCresponse);
 		   	$RCresponse->set($connection,$id,$RCrequest);
@@ -455,9 +510,18 @@ class Worker{
 				$RCresponse->bad($RCrequest,500,$e->getMessage());
 			}
 		} finally {
-			$RCrequest->unset($id);
-			$RCresponse->unset($id);
-			static::finishRequest();
+			$connections = self::$requestDatabases[$scope];
+			unset(self::$requestDatabases[$scope]);
+			try {
+				if($connections){ \RC\Helper\Db::releaseRequestConnections($connections); }
+				if(self::$_frame === 'swoole' && class_exists(\RC\Helper\Db\CoroutineScope::class, false)){
+					\RC\Helper\Db\CoroutineScope::finish();
+				}
+			} finally {
+				$RCrequest->unset($id);
+				$RCresponse->unset($id);
+				static::finishRequest();
+			}
         }
         return null;
     }
@@ -740,7 +804,7 @@ class Worker{
 					
 				});
 
-				$server->on('start',function() use ($config,$process,$processes,$start_app){
+				$server->on('start',function() use ($config,$processes,$start_app){
 					swoole_set_process_name($config['name']);
 					if(!static::shouldPrintCustomCliBanner()){
 						if($start_app){

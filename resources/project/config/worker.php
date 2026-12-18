@@ -22,8 +22,12 @@ return [
     'enable_static_preload' => (bool) rcEnv('workerman.enable_static_preload', true),
     'static_preload_extensions' => rcEnv('workerman.static_preload_extensions', ['css', 'js', 'html', 'htm', 'json', 'svg', 'txt', 'xml']),
     'static_preload_time_limit' => rcEnv('workerman.static_preload_time_limit', 0.5),
+    'static_preload_max_file_bytes' => rcEnv('workerman.static_preload_max_file_bytes', 2 * 1024 * 1024),
+    'static_preload_max_bytes' => rcEnv('workerman.static_preload_max_bytes', 32 * 1024 * 1024),
     'index_default' => rcEnv('workerman.index_default', 'index.html'),
     'max_request' => max(1, (int) rcEnv('workerman.max_request', 1000000)),
+    // Maximum drain time in seconds after this worker stops accepting connections.
+    'recycle_timeout' => rcEnv('workerman.recycle_timeout', 30),
     'max_package_size' => max(1, (int) rcEnv('workerman.max_package_size', 10 * 1024 * 1024)),
     'pid_file' => rcEnv('workerman.pid_file', runtime_path() . '/RC_Workerman.pid'),
     'log_file' => rcEnv('workerman.log_file', runtime_path() . '/RC_Workerman_Log.log'),

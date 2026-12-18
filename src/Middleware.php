@@ -38,7 +38,7 @@ class Middleware{
     }
 
     /** Support class strings and the existing support/middleware handle shorthand, never arbitrary relative includes. */
-    private static function resolve($item): array
+    private static function resolve($item): \Closure
     {
         if (is_array($item)) {
             $handle = $item['handle'] ?? null;
@@ -54,9 +54,13 @@ class Middleware{
             $class = $item;
         }
         self::validateClass($class);
-        $callable = [Container::get($class), 'handle'];
-        if (!is_callable($callable)) { throw new \InvalidArgumentException('Middleware handle is not callable.'); }
-        return $callable;
+        return self::callback($class);
+    }
+
+    /** The compiled middleware chain holds only class names, including path and route guards. */
+    public static function callback(string $class): \Closure
+    {
+        return static fn($request, $next) => (new $class())->handle($request, $next);
     }
 
     /** Internal declaration check shared by config and routes; never instantiate resources before worker startup. */

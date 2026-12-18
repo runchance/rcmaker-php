@@ -112,7 +112,7 @@ class Laravel implements Bootstrap
         $container->instance('db.transactions', $transactions);
         if (class_exists(\Illuminate\Events\Dispatcher::class)) {
             $events = new \Illuminate\Events\Dispatcher($container);
-            $events->setTransactionManagerResolver(static fn() => $transactions);
+            $events->setTransactionManagerResolver(static fn() => CoroutineScope::current()?->transactions() ?? $transactions);
             $capsule->setEventDispatcher($events);
         }
         $capsule->getDatabaseManager()->extend('mongodb', static function (array $settings, string $name) {
@@ -150,6 +150,7 @@ class Laravel implements Bootstrap
     public static function synchronizeConnectionCache(\Illuminate\Database\DatabaseManager $manager): void
     {
         if (self::$capsule === null || self::$capsule->getDatabaseManager() !== $manager) { return; }
+        if (IS_CLI && extension_loaded('swoole') && CoroutineScope::current()) { return; }
         $connections = $manager->getConnections();
         foreach (self::$dbs as $type => $ids) {
             foreach ($ids as $id => $connection) {
@@ -168,7 +169,10 @@ class Laravel implements Bootstrap
         if (!isset(self::$configuration['connections'][$type])) {
             throw new \InvalidArgumentException('Laravel connection is not configured: ' . $type);
         }
-        if (isset(self::$dbs[$type][(string) $id])) { return self::$dbs[$type][(string) $id]; }
+        $scoped = IS_CLI && extension_loaded('swoole') && CoroutineScope::current() !== null;
+        if (!$scoped && isset(self::$dbs[$type][(string) $id])) {
+            return self::requestConnection(self::$dbs[$type][(string) $id]);
+        }
         $settings = self::$configuration['connections'][$type];
         self::requirePackage($settings['driver']);
         $name = $type;
@@ -177,6 +181,14 @@ class Laravel implements Bootstrap
             self::$capsule->addConnection($settings, $name);
         }
         $connection = $manager->connection($name);
-        return self::$dbs[$type][(string) $id] = $connection;
+        if ($scoped) { return $connection; }
+        self::$dbs[$type][(string) $id] = $connection;
+        return self::requestConnection($connection);
+    }
+
+    private static function requestConnection(ConnectionInterface $connection): ConnectionInterface
+    {
+        if (IS_CLI) { \RC\Worker::trackDatabase('laravel', $connection); }
+        return $connection;
     }
 }

@@ -3,6 +3,7 @@
 namespace RC\Helper\Db\Laravel;
 
 use Illuminate\Database\Connection;
+use RC\Helper\Db\CoroutineScope;
 use RC\Helper\Db\Laravel;
 use UnitEnum;
 
@@ -11,10 +12,23 @@ use function Illuminate\Support\enum_value;
 /** Native query resolution with RC cache synchronization only when connections are explicitly replaced. */
 class DatabaseManager extends \Illuminate\Database\DatabaseManager
 {
+    // Use the same map for Eloquent, Capsule, purge(), reconnect() and native DB calls.
+    protected $connections = [] {
+        &get {
+            if (IS_CLI && extension_loaded('swoole') && ($scope = CoroutineScope::current())) {
+                return $scope->laravel;
+            }
+            return $this->connections;
+        }
+    }
+
     /** Bind MongoDB cleanup to its owning manager, including a direct connection->disconnect() call. */
     protected function configure(Connection $connection, $type)
     {
         $connection = parent::configure($connection, $type);
+        if (IS_CLI && extension_loaded('swoole') && ($scope = CoroutineScope::current())) {
+            $connection->setTransactionManager($scope->transactions());
+        }
         if ($connection instanceof MongoConnection) {
             $connection->setRcmakerDisconnectHandler(function (MongoConnection $closed): void {
                 foreach ($this->connections as $name => $cached) { if ($cached === $closed) { unset($this->connections[$name]); } }

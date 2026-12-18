@@ -11,7 +11,29 @@ abstract class StaticFacade extends \think\Facade
     private static array $managers = [];
     private static int $sequence = 0;
 
-    /** Internal factory: one class per configured driver/ID, retaining the actual framework cache slot by reference. */
+    /** Install once at Swoole bootstrap, before the manager registers its model maker. */
+    public static function installCoroutineManager(): void
+    {
+        if (class_exists(\think\Container::class)) {
+            $container = \think\Container::getInstance();
+            if (!$container->bound(\think\DbManager::class)) {
+                $container->instance(\think\DbManager::class, new CoroutineManager());
+            }
+        } else {
+            // Standalone ThinkORM ships its own facade without think-container.
+            parent::$instance ??= new CoroutineManager();
+        }
+        if (!(self::nativeManager() instanceof CoroutineManager)) {
+            throw new \LogicException('Initialize RC ThinkORM before using the Swoole database manager.');
+        }
+    }
+
+    public static function nativeManager(): \think\DbManager
+    {
+        return class_exists(\think\Container::class) ? \think\facade\Db::instance() : parent::$instance;
+    }
+
+    /** One facade class per configured driver/ID. Coroutine identity never becomes part of the class name. */
     public static function rcmakerBind(\think\db\ConnectionInterface &$connection, array $config, string $type, int|string $id, string $key): string
     {
         if (isset(self::$classes[$type][$key])) {
@@ -36,7 +58,7 @@ abstract class StaticFacade extends \think\Facade
     }
 
     /** Keep inherited Facade factory dispatch bound without constructing global/model managers again. */
-    protected static function createFacade(string $class = '', array $args = [], bool $newInstance = false): \think\DbManager
+    protected static function createFacade(string|bool $class = '', array $args = [], bool $newInstance = false): \think\DbManager
     {
         return static::instance(...$args);
     }

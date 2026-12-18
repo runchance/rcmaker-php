@@ -10,7 +10,7 @@ namespace RC\Helper\Db\ThinkOrm;
 final class FacadeManager extends \think\DbManager
 {
     private \think\DbManager $delegate;
-    private \think\db\ConnectionInterface $connection;
+    private ?\think\db\ConnectionInterface $connection = null;
     private array $initialConfig;
     private string $connectionType;
     private int|string $connectionId;
@@ -19,8 +19,8 @@ final class FacadeManager extends \think\DbManager
     /** Bind a framework-owned cache slot without calling the parent constructor or registering another model maker. */
     public function __construct(\think\db\ConnectionInterface &$connection, array $config, string $type, int|string $id, string $key)
     {
-        $this->delegate = \think\facade\Db::instance();
-        $this->connection =& $connection;
+        $this->delegate = StaticFacade::nativeManager();
+        if (!($this->delegate instanceof CoroutineManager)) { $this->connection =& $connection; }
         $this->initialConfig = $config;
         $this->config = $config;
         $this->config['default'] = $type;
@@ -37,10 +37,14 @@ final class FacadeManager extends \think\DbManager
             return $this->delegate->connect($name, $force);
         }
         $bound = $name === $this->connectionType;
-        if (!$force && $bound) {
+        $scoped = $this->delegate instanceof CoroutineManager;
+        if (!$scoped && !$force && $bound) {
+            // A heartbeat may have retired the bound connection since the caller saved this facade.
+            if ($this->connection === null) { return \database('think', $name, $this->connectionId, native: true); }
+            if (IS_CLI) { \RC\Worker::trackDatabase('think', $this->connection); }
             return $this->connection;
         }
-        if (!$force && isset($this->instance[$name])) {
+        if (!$scoped && !$force && isset($this->instance[$name])) {
             return $this->instance[$name];
         }
         $settings = $this->getConnectionConfig($name);
@@ -54,8 +58,11 @@ final class FacadeManager extends \think\DbManager
             $settings['rcmaker_connection_name'] = 'name:' . bin2hex($name);
             $connection = $this->delegate->connect($settings, $force);
         }
+        if ($scoped) { return $connection; }
         if ($bound) {
-            return $this->connection = $connection;
+            $this->connection = $connection;
+            if (IS_CLI) { \RC\Worker::trackDatabase('think', $this->connection); }
+            return $this->connection;
         }
         return $this->instance[$name] = $connection;
     }

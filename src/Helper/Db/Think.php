@@ -77,6 +77,9 @@ class Think implements Bootstrap
             return;
         }
         // One manager initializes upstream models once; connection IDs never change its default.
+        if (CoroutineScope::enabled()) {
+            ThinkOrm\StaticFacade::installCoroutineManager();
+        }
         \think\facade\Db::setConfig(self::$config);
         \database('think', '', 1, self::class, self::$config, self::$support);
     }

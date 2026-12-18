@@ -637,6 +637,61 @@ class Db{
 		}
 	}
 
+	/** @internal Inspect existing driver state only. A lazy SQL connection must remain lazy. */
+	public static function transactionActive(string $engine, object $connection): bool {
+		if ($engine === 'medoo') { return $connection->pdo->inTransaction(); }
+		if ($engine === 'laravel') {
+			if ($connection->transactionLevel() > 0) { return true; }
+			$pdo = $connection->getRawPdo();
+			return $pdo instanceof PDO && $pdo->inTransaction();
+		}
+		if ($engine === 'think') {
+			if (method_exists($connection, 'getPdo')) {
+				$pdo = $connection->getPdo();
+				return $pdo instanceof PDO && $pdo->inTransaction();
+			}
+			return method_exists($connection, 'getSession') && $connection->getSession()?->isInTransaction();
+		}
+		return false;
+	}
+
+	/** @internal Roll back leaked transactions without committing, reconnecting idle drivers or masking a request failure. */
+	public static function releaseRequestConnections(array $connections): void {
+		foreach ($connections as $entry) {
+			[$engine, $connection] = $entry;
+			try {
+				if (!self::transactionActive($engine, $connection)) { continue; }
+				if ($engine === 'medoo') {
+					if (!$connection->pdo->rollBack()) {
+						throw \RC\Helper\Db\PdoFailure::fromPdo($connection->pdo, 'Could not roll back the request transaction.');
+					}
+				} elseif ($engine === 'laravel') {
+					if ($connection->transactionLevel() > 0) { $connection->rollBack(0); }
+					else { $connection->getRawPdo()->rollBack(); }
+				} elseif ($engine === 'think') {
+					// Each rollback releases one level. A broken driver must not stall the worker.
+					for ($i = 0; $i < 64; ++$i) {
+						$connection->rollback();
+						if (!self::transactionActive($engine, $connection)) { continue 2; }
+					}
+					throw new \RuntimeException('ThinkORM transaction did not close.');
+				}
+			} catch (\Throwable $error) {
+				// Invalidate only this exact cache slot. Another lookup may already have replaced it.
+				if ($entry[2] === $connection) { $entry[2] = null; }
+				try {
+					if ($engine === 'think') { $connection->close(); }
+					if ($engine === 'laravel') {
+						$manager = \RC\Helper\Db\Laravel::manager();
+						$name = $connection->getName();
+						if (($manager->getConnections()[$name] ?? null) === $connection) { $manager->purge($name); }
+					}
+				} catch (\Throwable) {}
+				error_log('[db] ' . $engine . ' request rollback failed: ' . $error->getMessage());
+			}
+		}
+	}
+
 	public function cm(){
 		return $this->commit();
 	}
@@ -696,6 +751,8 @@ class Db{
 		return $this->startTrans();
 	}
 	public function startTrans(){
+		// Also cover connections supplied by setConn() instead of database().
+		if (IS_CLI) { \RC\Worker::trackDatabase($this->engine, $this->connect); }
 		switch($this->engine){
 			case 'think':
 				$this->connect->startTrans();
@@ -1196,7 +1253,7 @@ class Db{
 				try {
 					$field = $this->medooParseFields($field);
 					$config = is_array($listRows) ? $listRows : [];
-					$listRows = (int)($config['list_rows'] ?? $listRows ?? 15);
+					$listRows = (int)(is_array($listRows) ? ($config['list_rows'] ?? 15) : ($listRows ?? 15));
 					if ($listRows < 1) {
 						throw new \InvalidArgumentException('Pagination list_rows must be greater than zero.');
 					}

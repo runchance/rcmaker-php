@@ -19,6 +19,8 @@ class FileSessionHandler implements SessionHandlerInterface
     private array $locks = [];
     private int $ownerPid;
     private bool $busy = false;
+    private ?\FilesystemIterator $gcCursor = null;
+    private bool $gcScheduled = false;
 
     /** Framework bootstrap supplies runtime_path()/sessions; direct users should explicitly set save_path. */
     public function __construct(array $config = [])
@@ -131,27 +133,67 @@ class FileSessionHandler implements SessionHandlerInterface
         });
     }
 
-    /** Inspect only valid session filenames; take the writer's lock before rechecking age and removing a file. */
+    /** A worker coalesces triggers and yields between batches. Short-lived SAPIs cannot retain a scan cursor. */
     public function gc(int $maxLifetime): bool
     {
         if ($maxLifetime < 1) { throw new \InvalidArgumentException('Session GC lifetime must be positive.'); }
-        foreach (new \FilesystemIterator($this->directory, \FilesystemIterator::SKIP_DOTS) as $file) {
-            if (!str_starts_with($file->getFilename(), static::$sessionFilePrefix)) { continue; }
-            $id = substr($file->getFilename(), strlen(static::$sessionFilePrefix));
-            if (!self::validId($id) || $file->isLink()) { continue; }
-            $this->locked($id, static function (string $path) use ($maxLifetime): bool {
+        if ($this->ownerPid !== getmypid()) { $this->busy = false; $this->close(); $this->ownerPid = getmypid(); }
+        if ($this->gcScheduled) { return true; }
+        $loop = class_exists(\Workerman\Worker::class, false) ? \Workerman\Worker::$globalEvent : null;
+        $swoole = !$loop && extension_loaded('swoole') && \RC\Worker::getWorker() !== null;
+        $afterResponse = PHP_SAPI === 'fpm-fcgi';
+        if (!$loop && !$swoole && !$afterResponse) {
+            $this->collectBatch($maxLifetime);
+            return true;
+        }
+        $run = function () use ($maxLifetime, $afterResponse): void {
+            if (!$this->gcScheduled) { return; }
+            $this->gcScheduled = false;
+            try {
+                if ($afterResponse && function_exists('fastcgi_finish_request')) { fastcgi_finish_request(); }
+                do { $this->collectBatch($maxLifetime); } while ($afterResponse && $this->gcCursor !== null);
+                if ($this->gcCursor !== null) { $this->gc($maxLifetime); }
+            } catch (\Throwable $error) {
+                $this->gcCursor = null;
+                error_log('[session-gc] ' . $error->getMessage());
+            }
+        };
+        if ($afterResponse) { register_shutdown_function($run); }
+        elseif ($loop) { $loop->delay(0.01, $run); }
+        elseif (\Swoole\Timer::after(10, $run) === false) { return false; }
+        $this->gcScheduled = true;
+        return true;
+    }
+
+    /** Count all entries, including unrelated files. Never queue behind a writer for maintenance. */
+    private function collectBatch(int $maxLifetime): void
+    {
+        $cursor = $this->gcCursor ??= new \FilesystemIterator($this->directory, \FilesystemIterator::SKIP_DOTS);
+        $deadline = hrtime(true) + 2000000;
+        $cutoff = time() - $maxLifetime;
+        for ($i = 0; $i < 64 && $cursor->valid(); ++$i) {
+            if ($i && hrtime(true) >= $deadline) { return; }
+            $name = $cursor->getFilename();
+            $cursor->next();
+            if (!str_starts_with($name, static::$sessionFilePrefix)) { continue; }
+            $id = substr($name, strlen(static::$sessionFilePrefix));
+            if (!self::validId($id)) { continue; }
+            $path = $this->directory . $name;
+            clearstatcache(true, $path);
+            if (is_link($path) || !is_file($path) || @filemtime($path) > $cutoff) { continue; }
+            $this->locked($id, static function (string $path) use ($cutoff): bool {
                 clearstatcache(true, $path);
                 if (is_file($path)) {
                     $modified = filemtime($path);
                     if ($modified === false) { throw new \RuntimeException('Cannot inspect the session timestamp.'); }
-                    if ($modified <= time() - $maxLifetime && !unlink($path)) {
+                    if ($modified <= $cutoff && !unlink($path)) {
                         throw new \RuntimeException('Cannot collect the expired session file.');
                     }
                 }
                 return true;
-            });
+            }, true);
         }
-        return true;
+        if (!$cursor->valid()) { $this->gcCursor = null; }
     }
 
     /** Release only this instance's bounded set of lock descriptors; later operations can reopen them. */
@@ -159,11 +201,13 @@ class FileSessionHandler implements SessionHandlerInterface
     {
         if ($this->busy) { throw new \LogicException('Cannot close an active file session operation.'); }
         foreach ($this->locks as $stream) { if (is_resource($stream)) { fclose($stream); } }
+        $this->gcCursor = null;
+        $this->gcScheduled = false;
         $this->locks = []; return true;
     }
 
     /** At most 64 stripe files per directory avoid unbounded, unsafe lock-file deletion races. */
-    private function locked(string $id, \Closure $operation): bool
+    private function locked(string $id, \Closure $operation, bool $nonBlocking = false): bool
     {
         $path = $this->path($id);
         if ($this->ownerPid !== getmypid()) { $this->busy = false; $this->close(); $this->ownerPid = getmypid(); }
@@ -179,7 +223,10 @@ class FileSessionHandler implements SessionHandlerInterface
             $this->locks[$key] = $stream;
         }
         $stream = $this->locks[$key];
-        if (!flock($stream, LOCK_EX)) { throw new \RuntimeException('Cannot lock the session file.'); }
+        if (!flock($stream, $nonBlocking ? LOCK_EX | LOCK_NB : LOCK_EX, $wouldBlock)) {
+            if ($nonBlocking && $wouldBlock) { return false; }
+            throw new \RuntimeException('Cannot lock the session file.');
+        }
         $this->busy = true;
         try {
             clearstatcache(true, $path);

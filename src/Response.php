@@ -281,9 +281,13 @@ class Response
         $this->_status = $object->getStatusCode(); $this->log_list(); $this->connection->status($this->_status);
         $headers = $object->getHeaders(); $headers['Content-Type'] ??= 'text/html;charset=utf-8';
         unset($headers['Content-Length'], $headers['Transfer-Encoding'], $headers['Connection']);
+        $sendBody = $object->sendsBody();
+        if (!$sendBody && !$object->bodyForbidden() && !$object->isEventStream()) {
+            $headers['Content-Length'] = (string) $object->representationLength();
+        }
         foreach ($headers as $name => $value) { foreach ((array) $value as $item) { $this->connection->header($name, $item); } }
-        if ($object->file !== null && $object->sendsBody()) { $this->connection->sendfile($object->file['file'], $object->file['offset'], $object->file['length']); }
-        else { $this->connection->end($object->sendsBody() ? $object->rawBody() : ''); }
+        if ($object->file !== null && $sendBody) { $this->connection->sendfile($object->file['file'], $object->file['offset'], $object->file['length']); }
+        else { $this->connection->end($sendBody ? $object->rawBody() : ''); }
     }
 
     /** Use the same emitter directly for the canonical facade; preserve virtual send hooks on extensions. */

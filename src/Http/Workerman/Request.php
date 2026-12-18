@@ -53,7 +53,7 @@ class Request extends \Workerman\Protocols\Http\Request
     {
         if ($this->rcParsedHeaders === null || !isset($this->data['path'])) { return; }
         $this->rcRoutingKey = ($this->rcParsedHeaders['host'] ?? '') . "\0" . $this->rcParsedMethod . "\0"
-            . $this->data['path'] . "\0" . $this->data['query_string'];
+            . $this->data['path'] . "\0" . ($this->data['query_string'] === '' ? '' : \RC\Controller::routingQuery($this));
     }
 
     /** Return the RC lifecycle adapter while retaining the original Workerman Session return contract. */

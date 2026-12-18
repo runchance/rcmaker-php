@@ -18,6 +18,14 @@ class Controller{
 	private static $_routeCacheLimit = 1024;
 	private static $_callbacks = [];
 	private static $_staticMemory = [];
+	private static int $staticBytes = 0;
+	private const PRELOAD_FILE_BYTES = 2097152;
+	private const PRELOAD_TOTAL_BYTES = 33554432;
+	private const STATIC_KEYS = [
+		'document_root', 'index_default', 'enable_static_file', 'enable_static_php', 'enable_static_gzip',
+		'enable_static_preload', 'static_preload_extensions', 'static_preload_time_limit', 'static_only', 'static_encryption',
+		'static_preload_max_file_bytes', 'static_preload_max_bytes',
+	];
 	private static $_appProcess = null;
 	private static $_processDefaultApp = null;
 	private static $_controllerTargets = [];
@@ -270,25 +278,25 @@ class Controller{
 		return 'application/octet-stream';
 	}
 
-	private static function shouldPreloadStaticFile($file, $config){
-		$extension = strtolower((string) pathinfo($file, PATHINFO_EXTENSION));
-		return in_array($extension, self::getStaticPreloadExtensions($config), true);
+	private static function preloadLimit(array $config, string $key, int $default): int{
+		$value = $config[$key] ?? $default;
+		return is_numeric($value) && (int)$value >= 0 ? (int)$value : $default;
 	}
 
-	private static function buildStaticMemoryEntry($file, $config = []){
+	private static function buildStaticMemoryEntry($file, $config, int $size){
         if (isset($config['static_encryption']) && $config['static_encryption'] !== false && $config['static_encryption'] !== '') {
             $decoded = \RC\StaticFile\Registry::forConfig($config)->read($file);
             if ($decoded !== null) { return self::buildStaticEntry($file, $decoded, self::isStaticGzipEnabled($config)); }
         }
-		$body = @file_get_contents($file);
-		if(!is_string($body)){
+		$body = @file_get_contents($file, false, null, 0, $size + 1);
+		if(!is_string($body) || strlen($body) !== $size){
 			return null;
 		}
-        return self::buildStaticEntry($file, $body);
+        return self::buildStaticEntry($file, $body, self::isStaticGzipEnabled($config));
     }
 
     /** Build representation metadata from plaintext, shared by preload and authenticated live reads. */
-    private static function buildStaticEntry($file, string $body, bool $compress = true){
+    private static function buildStaticEntry($file, string $body, bool $compress){
 		$mtime = @filemtime($file);
 		if ($mtime === false) { return null; }
 		$gzip = null;
@@ -311,7 +319,12 @@ class Controller{
 	}
 
 	/** Build one root privately; a scan failure must not publish a partial cache. */
-	private static function preloadStaticDirectory($documentRoot, $config, $appName = 'default'){
+	private static function preloadStaticDirectory($documentRoot, $config, $appName, int &$remaining){
+		$extensions = self::getStaticPreloadExtensions($config);
+		$fileLimit = self::preloadLimit($config, 'static_preload_max_file_bytes', self::PRELOAD_FILE_BYTES);
+		$budget = min($remaining, self::preloadLimit($config, 'static_preload_max_bytes', self::PRELOAD_TOTAL_BYTES));
+		$memoryLimit = ini_parse_quantity(ini_get('memory_limit'));
+		if(!$fileLimit || !$budget){ return []; }
 		$appName = self::staticPreloadAppName($appName);
 		$entries = [];
 		$started = microtime(true);
@@ -327,21 +340,30 @@ class Controller{
 				echo '[static-preload] stop app=' . $appName . ' reason=time_limit loaded=' . $loaded . ' elapsed=' . round(microtime(true) - $started, 4) . 's' . PHP_EOL;
 				break;
 			}
-			if(!$item->isFile()){
+			if($budget < 1024){ break; }
+			if(!$item->isFile() || $item->isLink()){
 				continue;
 			}
 			$file = self::canonicalStaticPath($item->getPathname());
 			if($file === false){
 				continue;
 			}
-			if(!self::shouldPreloadStaticFile($file, $config)){
+			if(isset($entries[$file]) || !in_array(strtolower(pathinfo($file, PATHINFO_EXTENSION)), $extensions, true)){
 				continue;
 			}
-			$entry = self::buildStaticMemoryEntry($file, $config);
-			if($entry !== null){
-				$entries[$file] = $entry;
-				$loaded++;
-			}
+			// Charge keys and array overhead even for empty files. Reserve working space during reload/gzip.
+			$overhead = 1024 + strlen($file);
+			$size = @filesize($file);
+			if($size === false || $size > $fileLimit || $size + $overhead > $budget){ continue; }
+			if($memoryLimit > 0 && $memoryLimit - memory_get_usage(true) < 4194304 + $size * 4){ continue; }
+			$entry = self::buildStaticMemoryEntry($file, $config, $size);
+			if($entry === null){ continue; }
+			$bytes = $overhead + strlen($entry['body']) + strlen($entry['gzip'] ?? '') + strlen($entry['mime']);
+			if($bytes > $budget || strlen($entry['body']) > $fileLimit){ unset($entry); continue; }
+			$entries[$file] = $entry;
+			$remaining -= $bytes;
+			$budget -= $bytes;
+			$loaded++;
 		}
 		echo '[static-preload] done app=' . $appName . ' loaded=' . $loaded . ' elapsed=' . round(microtime(true) - $started, 4) . 's' . PHP_EOL;
 		return $entries;
@@ -361,6 +383,7 @@ class Controller{
 
     /** Different encryption policies sharing a document root must never share decrypted cache entries. */
     private static function staticMemoryKey(string $root, array $config): string {
+        if (!self::isStaticGzipEnabled($config)) { $root = "plain\0" . $root; }
         $profile = $config['static_encryption'] ?? false;
         if ($profile === false || $profile === '') { return $root; }
         if (!is_string($profile)) { throw new \RuntimeException('static_encryption must be a profile name or false.'); }
@@ -386,6 +409,7 @@ class Controller{
 	/** Discard inherited bytes so replacement workers can safely fall back to ordinary static serving. */
 	public static function clearStaticPreload():void{
 		self::$_staticMemory = [];
+		self::$staticBytes = 0;
 	}
 
 	private static function warmupStaticPreloadByProcess($processName, $processScoped, $replace = false){
@@ -394,42 +418,35 @@ class Controller{
 			throw new \Exception('config error!');
 		}
         $conf = \RC\StaticFile\Registry::apply($conf);
-		$configs = [];
-		if((!$processScoped || $processName === null) && self::isStaticPreloadEnabled($conf)){
-			$configs[] = [
-				'app' => $conf['default_app'] ?? 'index',
-				'config' => $conf,
-			];
-		}
-		foreach(($conf['app'] ?? []) as $appName => $appconf){
-			if(!is_array($appconf)){
-				continue;
-			}
-			$bindProcess = trim((string)($appconf['bind_process'] ?? ''));
-			$bindProcess = $bindProcess === '' ? null : $bindProcess;
-			if($processScoped && $bindProcess !== $processName){
-				continue;
-			}
-			$merged = array_merge($conf, $appconf);
-			if(self::isStaticPreloadEnabled($merged)){
-				$configs[] = [
-					'app' => $appName,
-					'config' => $merged,
-				];
-			}
+		$frame = ($conf['cli_frame'] ?? 'workerman') === 'swoole' ? 'swoole' : 'worker';
+		$worker = Config::get($frame, null, $replace) ?: [];
+		$processes = Config::get('process', null, $replace) ?: [];
+		$apps = $conf['app'] ?? [];
+		$default = $conf['default_app'] ?? 'index';
+		if(($conf['start_app'] ?? true) && !isset($apps[$default])){
+			$apps = [$default => []] + $apps;
 		}
 		$snapshot = $replace ? [] : self::$_staticMemory;
-		foreach($configs as $item){
-			$config = $item['config'];
-			$documentRoot = self::resolveDocumentRoot($config['document_root'] ?? '');
-			$realRoot = self::canonicalStaticPath($documentRoot);
-			if($realRoot === false){
-				continue;
-			}
-            $memoryKey = self::staticMemoryKey($realRoot, $config);
-            if (isset($snapshot[$memoryKey])) { continue; }
-			$snapshot[$memoryKey] = self::preloadStaticDirectory($realRoot, $config, $item['app']);
+		$limit = self::preloadLimit($conf + $worker, 'static_preload_max_bytes', self::PRELOAD_TOTAL_BYTES);
+		$remaining = $limit - ($replace ? 0 : self::$staticBytes);
+		foreach($apps as $appName => $appconf){
+			if($remaining <= 0){ break; }
+			if(!is_array($appconf)){ continue; }
+			$binding = trim((string)($appconf['bind_process'] ?? ''));
+			$binding = $binding === '' ? null : $binding;
+			if($processScoped && $binding !== $processName){ continue; }
+			if($binding === null && !($conf['start_app'] ?? true)){ continue; }
+			$process = $binding !== null ? ($processes[$binding] ?? []) : [];
+			// Same precedence as dispatch: explicit app, global app settings, APP process, worker.
+			$config = $appconf + $conf + $process + $worker;
+			if(!self::isStaticPreloadEnabled($config) || !($config['enable_static_file'] ?? true)){ continue; }
+			$realRoot = self::canonicalStaticPath(self::resolveDocumentRoot($config['document_root'] ?? ''));
+			if($realRoot === false || !is_dir($realRoot)){ continue; }
+			$memoryKey = self::staticMemoryKey($realRoot, $config);
+			if(isset($snapshot[$memoryKey])){ continue; }
+			$snapshot[$memoryKey] = self::preloadStaticDirectory($realRoot, $config, $appName, $remaining);
 		}
+		self::$staticBytes = $limit - $remaining;
 		self::$_staticMemory = $snapshot;
 	}
 
@@ -446,37 +463,30 @@ class Controller{
 		$headers = [
 			'Content-Type' => $entry['mime'],
 		];
-		if(self::isStaticGzipEnabled($config)) { $headers['Vary'] = 'Accept-Encoding'; }
-		if(self::isStaticGzipEnabled($config) && self::clientAcceptsGzip($request) && !$request->header('range', '') && is_string($entry['gzip'])){
+		$gzip = self::isStaticGzipEnabled($config);
+		if($gzip) { $headers['Vary'] = 'Accept-Encoding'; }
+		if($gzip && is_string($entry['gzip']) && !$request->header('range', '') && self::clientAcceptsGzip($request)){
 			$headers['Content-Encoding'] = 'gzip';
-			$headers['Vary'] = 'Accept-Encoding';
 			return (new ResponseObj($request, 200, $headers, $entry['gzip']))->withFileValidators($entry['mtime']);
 		}
 		return (new ResponseObj($request, 200, $headers, $entry['body']))->withFileValidators($entry['mtime']);
 	}
 
 	private static function gzipStaticResponse($request, $config, $file){
-		if(self::isStaticPreloadEnabled($config)){
-			return null;
-		}
 		if(!self::isStaticGzipEnabled($config) || !function_exists('gzencode')){
 			return null;
 		}
-		if(!self::clientAcceptsGzip($request)){
-			return null;
-		}
-		if($request->header('range', '')){
-			return null;
-		}
-		if(!self::isCompressibleStaticFile($file)){
+		if(!self::isCompressibleStaticFile($file) || $request->header('range', '') || !self::clientAcceptsGzip($request)){
 			return null;
 		}
 		$size = @filesize($file);
-		if($size === false || $size < 256){
+		// A preload miss must not turn a large stream into an unbounded in-memory compression job.
+		if($size === false || $size < 256 || $size > max(self::PRELOAD_FILE_BYTES,
+			self::preloadLimit($config, 'static_preload_max_file_bytes', self::PRELOAD_FILE_BYTES))){
 			return null;
 		}
-		$contents = @file_get_contents($file);
-		if(!is_string($contents) || $contents === ''){
+		$contents = @file_get_contents($file, false, null, 0, $size + 1);
+		if(!is_string($contents) || strlen($contents) !== $size){
 			return null;
 		}
 		$body = gzencode($contents, 6);
@@ -514,20 +524,32 @@ class Controller{
 
 
 
-	//调用控制器主方法
+	/** Only these query parameters participate in conventional dispatch. */
+	public static function routingQuery($request): string{
+		// Use the parser's effective values (including duplicate/encoded names), never raw query bytes.
+		$query = $request->get();
+		$a = $query['a'] ?? null;
+		$c = $query['c'] ?? null;
+		$m = $query['m'] ?? null;
+		return $a === null && $c === null && $m === null ? '' : serialize([$a, $c, $m]);
+	}
+
 	public static function call($request,$response,$config = array()){
 		self::$_mb = [];
         $native = $request::class === Request::class && (self::$nativeWireRouting ??= IS_CLI && Config::get('app', 'cli_frame') === 'workerman')
             ? $request->getRequest() : null;
         $native = $native !== null && $native::class === \RC\Http\Workerman\Request::class ? $native : null;
-        if ($native !== null && $native->rcRoutingKey !== null) {
+        if ($native !== null) {
+            // Parsing the two wire fields fills rcRoutingKey, including the method parsed with the URI.
+            if ($native->rcRoutingKey === null) {
+                if ($native->rcParsedHeaders === null) { $native->header(); }
+                $path = $native->path();
+            }
             $key = $native->rcRoutingKey;
         } else {
-            $host = $request->host();
             $path = $request->path();
-            $query = $request->queryString();
-            $method = $request->method();
-            $key = $native?->rcRoutingKey ?? $host . "\0" . $method . "\0" . $path . "\0" . ($query ?? '');
+            $key = $request->host() . "\0" . $request->method() . "\0" . $path . "\0"
+                . ($request->queryString() ? self::routingQuery($request) : '');
         }
 		$cached = static::$_callbacks[$key] ?? null;
 		if($cached !== null){
@@ -542,7 +564,7 @@ class Controller{
         		Stopwatch::start('__controller__');
 			}
 	        	$request->app = ['app'=>$app,'controller'=>$controller,'action'=>$action,'class'=>$controller_class];
-        	$request->setGet($args);
+            if ($args !== null || $native === null) { $request->setGet($args); }
             $response->response($app,$callback,$request);
             return null;
         }
@@ -554,7 +576,7 @@ class Controller{
 			return null;
 		}
 		$staticConfig = $config ?? [];
-		foreach (['document_root', 'index_default', 'enable_static_file', 'enable_static_php', 'enable_static_gzip', 'enable_static_preload', 'static_preload_extensions', 'static_preload_time_limit', 'static_only', 'static_encryption'] as $staticKey) {
+		foreach (self::STATIC_KEYS as $staticKey) {
 			if (array_key_exists($staticKey, self::$_mb)) {
 				$staticConfig[$staticKey] = self::$_mb[$staticKey];
 			}
@@ -619,8 +641,8 @@ class Controller{
 		$controller_class_file = $appdir.'/controller/'.$controller.'.php';
 		$request->setGet($args);
 		$request->app = ['app'=>$app,'controller'=>$controller,'action'=>$action,'class'=>$controller_class];
-		if(!class_exists($controller_class)){
-			if(Container::loadClass($controller_class_file,$controller_class)===false){
+		if(!class_exists($controller_class, false)){
+			if(!Container::loadController($controller_class_file,$controller_class)){
 				if($with_custom_route && self::fallbackMode($key, $request, $response)){
 					return null;
 				}
@@ -629,8 +651,8 @@ class Controller{
 			}
 		}
 		
-		if(\is_callable([$instance = Container::get($controller_class), $action])){
-			$callback = static::getCallback($app, [$instance, $action],$request,$args);
+		if(($handler = Container::controllerCallback($controller_class, $action)) !== null){
+			$callback = static::getCallback($app, $handler,$request,$args);
 			self::cacheCallback($key, [$callback, $app, $controller, $action, $args, $count, $controller_class]);
 			$response->response($app,$callback,$request);
 			
@@ -737,7 +759,8 @@ class Controller{
 				}
 			}
 			if (isset($handler[1]) && \is_string($handler[0]) && \class_exists($handler[0]) && !is_callable($handler) && !$staticString) {
-	                $handler = [Container::get($handler[0]), $handler[1]];
+	                $controllerClass = $handler[0];
+	                $handler = Container::controllerCallback($controllerClass, $handler[1]);
 	            }
 	        }
 
@@ -746,7 +769,7 @@ class Controller{
 					$controllerClass = is_object($handler[0]) ? get_class($handler[0]) : (new \ReflectionClass($handler[0]))->getName();
 				}
 				$callback = static::getCallback($app, $handler, $request, $args, $route);
-				self::cacheCallback($key, [$callback, $app, $controller, $action, $args, false, $controllerClass]);
+				self::cacheCallback($key, [$callback, $app, $controller, $action, $args, self::$_mb['count'], $controllerClass]);
 				$request->setGet($args);
 				$request->app = ['app'=>$app,'controller'=>$controller,'action'=>$action,'class'=>$controllerClass];
 				$response->response($app,$callback,$request);
@@ -810,7 +833,7 @@ class Controller{
         if (!$allowed) { return true; }
         $allow = implode(', ', array_unique($allowed));
         $callback = static::getCallback($app, static fn($request) => new ResponseObj($request, 405, ['Allow' => $allow], 'Method Not Allowed'), $request);
-        self::cacheCallback($key, [$callback, $app, '', '', null, false, null]);
+        self::cacheCallback($key, [$callback, $app, '', '', null, self::$_mb['count'], null]);
         $request->app = ['app'=>$app,'controller'=>'','action'=>'','class'=>null];
         $response->response($app, $callback, $request);
         return null;
@@ -909,7 +932,7 @@ class Controller{
 		}
 		$callback = static::getCallback($app, $call, $request, null, $route, true);
         // Slot 8 preserves static transport metadata without putting a file path in controller/app identity.
-        self::cacheCallback($key, [$callback, $app, '', null, null, false, null, null, $file]);
+        self::cacheCallback($key, [$callback, $app, '', null, null, $route && self::$_mb['count'], null, null, $file]);
         $request->app = ['app'=>$app,'controller'=>'','action'=>null,'class'=>null];
         $response->findStaticFile = true;
         $response->staticFile = $file;
@@ -924,7 +947,7 @@ class Controller{
         if ($route) {
             $route_middlewares = \array_reverse($route->getMiddleware());
             foreach ($route_middlewares as $class_name) {
-                $middlewares[] = [Container::get($class_name), 'handle'];
+                $middlewares[] = Middleware::callback($class_name);
             }
         }
         if (Middleware::hasMiddleware('__path__')) {
@@ -990,18 +1013,9 @@ class Controller{
 			'error_msg'=>$conf['error_msg'] ?? 'page error!',
 			'error_types'=>$conf['error_types'] ?? E_ALL &~E_NOTICE &~E_DEPRECATED,
 			'index'=>self::normalizeIndex($conf['index'] ?? 'index/index'),
-			'index_default'=>$conf['index_default'] ?? 'index.html',
+			'static' => array_intersect_key($conf, array_flip(self::STATIC_KEYS)),
 			'route'=>$conf['route'] ?? true,
 			'with_custom_route'=>$conf['with_custom_route'] ?? true,
-			'document_root'=>$conf['document_root'] ?? null,
-			'enable_static_file'=>$conf['enable_static_file'] ?? false,
-			'enable_static_php'=>$conf['enable_static_php'] ?? false,
-			'enable_static_gzip'=>$conf['enable_static_gzip'] ?? true,
-			'enable_static_preload'=>$conf['enable_static_preload'] ?? false,
-            'static_encryption'=>$conf['static_encryption'] ?? false,
-			'static_preload_extensions'=>$conf['static_preload_extensions'] ?? ['css', 'js', 'html', 'htm', 'json', 'svg', 'txt', 'xml'],
-			'static_preload_time_limit'=>$conf['static_preload_time_limit'] ?? 0.5,
-			'static_only'=>$conf['static_only'] ?? false,
 			'default_app'=>self::normalizeAppName($conf['default_app'] ?? 'index'),
 			'appcount'=>0,
 			'count'=>$conf['count'] ?? ['memory'=>true,'loadtime'=>true],
@@ -1029,6 +1043,7 @@ class Controller{
 			if(isset($appconf['index'])){
 				$appconf['index'] = self::normalizeIndex($appconf['index']);
 			}
+			$appconf['_static'] = array_intersect_key($appconf, array_flip(self::STATIC_KEYS)) + self::$_config['static'];
 			self::$_config['app'][$appname] = $appconf;
 			foreach(($appconf['domains'] ?? []) as $domain){
 				$domain = self::normalizeHost($domain);
@@ -1177,7 +1192,7 @@ class Controller{
 
 		
 		$config_map = [
-			'route','with_custom_route','index','index_default','debug','error_msg','count','document_root','enable_static_file','enable_static_php','enable_static_gzip','enable_static_preload','static_preload_extensions','static_preload_time_limit','static_only','static_encryption'
+			'route','with_custom_route','index','debug','error_msg','count'
 		];
 		$matchedApp = null;
 		$matchedAppConf = null;
@@ -1234,6 +1249,8 @@ class Controller{
 				}
 			}
 		}
+		// Only explicit settings may override the runtime passed by Worker::onMessage.
+		$config += $matchedAppConf['_static'] ?? self::$_config['static'];
 		$appAllowed = self::isAppAllowed($app);
 		if(!$appAllowed){
 			$app = $controller = $action = '';
